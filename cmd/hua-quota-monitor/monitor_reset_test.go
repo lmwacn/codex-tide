@@ -24,7 +24,7 @@ func TestMonitorResetReadiness(t *testing.T) {
 	}{
 		{"登录账号已变化", func() { c.profiles[0].ID = "different" }},
 		{"配置已变化", func() { c.monitor.Reset.Enabled = false }},
-		{"喜鹊模式", func() { c.monitor.Source = "magpie" }},
+		{"无本地授权", func() { c.profiles[0].Path = "" }},
 		{"配置损坏", func() { c.monitorErr = errors.New("无法读取") }},
 		{"账号操作中", func() { c.mutating = true }},
 		{"授权中", func() { c.loginCancel = func() {} }},

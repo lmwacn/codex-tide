@@ -18,7 +18,8 @@ function run() {
   const panel = {source:"local",magpie_available:true,
     accounts:[{...account,actions:[{title:"使用重置卡",action:"reset-use:a"}]}],
     reset:{enabled:false,mode:"expiry",minutes:120,threshold:10},settings:[{title:"同步本地项目",action:"sync"}]};
-  const update=()=>window.tideReceive({panel});
+  const widget={style:"ring",hidden:false,locked:false,appearance:"readable"};
+  const update=()=>window.tideReceive({panel,widget});
   update();
   check($(".grip") && $(".meters").textContent.includes("35%") && $(".meters").textContent.includes("90%"),"账号或额度展示不完整");
   $(".more").click();
@@ -34,6 +35,16 @@ function run() {
   click($("#settings"),"inspect-settings");
   click($("#primary"),"dashboard");
   click(control("sync"),"sync");
+  for(const op of ["widget-left","widget-right","widget-lock","widget-toggle"])click(control(op),op);
+  const style=$('select[aria-label="悬浮球样式"]');
+  check(style.value==="widget-ring","圆环默认设置错误");
+  style.value="widget-minimal";
+  style.onchange();
+  check(window.sent.at(-1)==="widget-minimal","极简样式未发送");
+  widget.hidden=true;update();
+  check(!control("widget-lock")&&control("widget-toggle").getAttribute("aria-checked")==="false","隐藏后入口未保留");
+  widget.hidden=false;widget.style="capsule";update();
+  check($('select[aria-label="悬浮球样式"]').value==="widget-capsule","旧版胶囊设置丢失");
   check(!control("reset-threshold") && control("reset-minutes").textContent.includes("120"),"到期模式错误");
   for (const action of ["reset-enable","reset-minutes","reset-before","reset-after","reset-force","reset-history"]) click(control(action),action);
   const mode=$('select[aria-label="使用条件"]');
@@ -50,17 +61,27 @@ function run() {
   panel.reset.blocked="等待恢复";
   update();
   check(control("reset-enable").disabled && !control("reset-force") && !!control("reset-history") && $(".error").textContent==="等待恢复","未阻止无效启用");
-  const source=$('select[aria-label="账号来源"]');
-  source.value="source:magpie";
-  source.onchange();
-  check(window.sent.at(-1)==="source:magpie","未切换来源");
+  click(control("source:magpie"),"source:magpie");
   panel.source="magpie";
+  delete panel.reset.blocked;
   panel.additions=[{title:"添加到喜鹊…",action:"magpie-add"},{title:"打开喜鹊",action:"open-magpie"}];
-  panel.accounts=[account];
+  panel.accounts.push({name:"c",label:"甲",magpie:true,cached:true,note:"工作区 A",
+    actions:[{title:"编辑备注",action:"note:c"},{title:"清除备注",action:"clear-note:c"}]},
+    {name:"d",label:"丁"},{name:"e",label:"戊"});
   update();
-  check(!control("reset-enable"),"喜鹊模式不能修改自动重置");
+  check(!control("reset-enable").disabled && control("source:local").getAttribute("aria-checked")==="true","开启同步仍需保留本地重置设置");
   $("#back").click();
-  check(!$(".grip") && !$(".more") && !$("#source").hidden,"喜鹊账号应只读");
+  check($(".grip") && !$("#source").hidden && document.querySelectorAll(".account").length===5,"应合并展示并保留拖动");
+  const search=$("#search");
+  search.value="工作区";
+  search.oninput();
+  check(document.querySelectorAll(".account").length===1 && $(".account").textContent.includes("喜鹊 · 缓存 · 工作区 A"),"同名账号应可通过备注区分");
+  $(".more").click();
+  click($("#popup button"),"note:c");
+  $(".more").click();
+  click($("#popup button:last-child"),"clear-note:c");
+  search.value="";
+  search.oninput();
   $("#primary").click();
   click($("#popup button"),"magpie-add");
   $("#primary").click();
@@ -70,11 +91,11 @@ function run() {
   update();
   check($(".error").textContent==="喜鹊不可用","来源错误未显示");
   click($("#settings"),"inspect-settings");
-  const picker=$('select[aria-label="账号来源"]');
-  check(!picker.options[0].disabled && picker.options[1].disabled,"喜鹊不可用时应允许切回本地");
-  picker.value="source:local";
-  picker.onchange();
-  check(window.sent.at(-1)==="source:local","未切回本地");
+  check(!control("source:local").disabled,"喜鹊不可用时应允许关闭同步");
+  click(control("source:local"),"source:local");
+  panel.source="local";
+  update();
+  check(control("source:magpie").disabled,"未安装喜鹊时不应开启同步");
 }
 
 const dir = fs.mkdtempSync(path.join(tmpdir(),"tide-winui-"));

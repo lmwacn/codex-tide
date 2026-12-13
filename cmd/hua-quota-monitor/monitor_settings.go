@@ -11,10 +11,11 @@ import (
 )
 
 type monitorSettings struct {
-	Source string        `json:"source"`
-	Order  []string      `json:"display_order,omitempty"`
-	Pin    string        `json:"magpie_pin,omitempty"`
-	Reset  resetSettings `json:"reset"`
+	Notes  map[string]string `json:"notes,omitempty"`
+	Source string            `json:"source"`
+	Order  []string          `json:"display_order,omitempty"`
+	Pin    string            `json:"magpie_pin,omitempty"`
+	Reset  resetSettings     `json:"reset"`
 }
 
 func (c *menuController) loadMonitor() {
@@ -42,7 +43,7 @@ func (c *menuController) loadMonitor() {
 }
 
 func (s monitorSettings) validate() error {
-	if s.Source != "local" && s.Source != "magpie" || s.Source == "magpie" && s.Reset.Enabled {
+	if s.Source != "local" && s.Source != "magpie" {
 		return errors.New("监控来源与用卡设置不兼容")
 	}
 	return s.Reset.validate()
@@ -65,15 +66,25 @@ func (c *menuController) saveMonitorLocked(next monitorSettings) error {
 	return err
 }
 
-func monitorActions(item profile, main string, result quotaResult, source string) []menuEntry {
-	if source == "magpie" {
+func (c *menuController) monitorActions(item profile, main string, result quotaResult) []menuEntry {
+	var notes []menuEntry
+	if !item.Active && item.Err == nil && (item.SwitchUser != "" || (!item.Magpie && !errors.Is(result.Err, errLoginExpired))) {
+		notes = append(notes, action("切换登录…", "switch-login:"+item.Name))
+	}
+	if item.identity() != "" {
+		notes = append(notes, action("设置备注…", "note:"+item.Name))
+		if c.monitor.note(item) != "" {
+			notes = append(notes, action("清除备注", "clear-note:"+item.Name))
+		}
+	}
+	if item.Magpie {
 		actions := []menuEntry{action("打开喜鹊", "open-magpie")}
 		if item.Name != main {
 			actions = append(actions, action("设为顶栏主账号", "select:"+item.Name))
 		}
-		return actions
+		return append(notes, actions...)
 	}
-	actions := accountActions(item, main)
+	actions := append(notes, accountActions(item, main)...)
 	if _, ok := resetCandidateFor(result, defaultResetPolicy(), true, time.Now()); ok {
 		actions = append(actions, divider(), action("使用重置卡…", "reset-use:"+item.Name))
 	}
@@ -93,15 +104,16 @@ func (c *menuController) monitorAction(op, arg string) bool {
 	case "magpie-add":
 		c.mu.Unlock()
 		return !magpie
-	case "source", "reorder":
-	case "select":
-		if !magpie {
-			c.mu.Unlock()
-			return false
+	case "source", "reorder", "select":
+	case "rename", "delete", "reveal", "reauthorize":
+		for _, p := range c.profiles {
+			if p.Name == arg && p.Magpie {
+				c.mu.Unlock()
+				return true
+			}
 		}
-	case "add-current", "import", "login", "temporary-login", "rename", "delete", "reveal", "reauthorize":
 		c.mu.Unlock()
-		return magpie
+		return false
 	default:
 		c.mu.Unlock()
 		return false
@@ -130,15 +142,23 @@ func (c *menuController) updateMonitorLocked(op, arg string) error {
 			return errors.New("未检测到喜鹊，请先安装喜鹊")
 		}
 		next.Source = arg
-		next.Reset.Enabled = false
+
 	case "select":
 		if !containsProfile(c.profiles, arg) {
 			return errors.New("未找到该账号")
 		}
 		next.Pin = arg
+		for _, p := range c.profiles {
+			if p.Name == arg && !p.Magpie {
+				if err := c.store.change(arg, "select", "", nil); err != nil {
+					return err
+				}
+				next.Pin = ""
+			}
+		}
 	case "reorder":
 		var names []string
-		if next.Source != "local" || json.Unmarshal([]byte(arg), &names) != nil || len(names) != len(c.profiles) {
+		if json.Unmarshal([]byte(arg), &names) != nil || len(names) != len(c.profiles) {
 			return errors.New("账号列表已变化，请重试")
 		}
 		seen := map[string]bool{}
@@ -157,8 +177,19 @@ func (c *menuController) updateMonitorLocked(op, arg string) error {
 	}
 	if op == "source" {
 		c.generation++
-		c.profiles = nil
-		c.results = make(map[string]quotaResult)
+		if next.Source == "local" {
+			var local []profile
+			for _, p := range c.profiles {
+				if !p.Magpie {
+					p.Linked = ""
+					p.SwitchUser = ""
+					local = append(local, p)
+				} else {
+					delete(c.results, p.Name)
+				}
+			}
+			c.profiles = local
+		}
 		c.refreshError = nil
 	} else if op == "select" {
 		for i := range c.profiles {

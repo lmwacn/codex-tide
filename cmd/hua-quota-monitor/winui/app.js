@@ -6,6 +6,15 @@
   const main = $("main"), search = $("#search"), back = $("#back"), gear = $("#settings");
   const primary = $("#primary"), refresh = $("#refresh"), popup = $("#popup"), shade = $("#shade");
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let transition;
+  window.tideTransition = open => {
+    transition?.cancel();
+    if (motion.matches) return;
+    const resting={opacity:1,transform:"translateY(0)"};
+    const offset={opacity:.2,transform:"translateY(5px)"};
+    transition=document.body.animate(open?[offset,resting]:[resting,offset],
+      {duration:open?145:105,easing:"cubic-bezier(.22,.68,.28,1)",fill:open?"none":"forwards"});
+  };
   const scroll = [0, 0];
   let page = 0, model = {}, panel = {}, dragging, anchor;
   let queued, signature, selecting = false;
@@ -233,7 +242,7 @@
     card.dataset.name = a.name;
     const head = row();
     head.classList.add("head");
-    if (panel.source!=="magpie" && !a.selected && !filtered) {
+    if (!a.selected && !filtered) {
       const grip = describe(el("button","icon grip"),"拖动或按上下键调整顺序");
       grip.append(icon("grip"));
       setupGrip(grip,card);
@@ -268,8 +277,12 @@
       head.append(button(a.resume_auth ? "继续授权" : "重新授权","login error",
         (a.resume_auth ? "reopen-login:" : "reauthorize:")+a.name,!a.resume_auth && panel.account_busy));
     card.append(head);
-    const summary = [a.cached && "缓存", a.auth_required && "需重新授权"].filter(Boolean);
-    if (summary.length) card.append(el("div","muted",summary.join(" · ")));
+    const summary = [a.magpie && "喜鹊", a.cached && "缓存", a.auth_required && "需重新授权", a.note].filter(Boolean).join(" · ");
+    if (summary) {
+      const subtitle = el("div","muted truncate",summary);
+      subtitle.title = summary;
+      card.append(subtitle);
+    }
     const meters = el("div","meters");
     if (a.five_hour && a.weekly) meters.append(meter(a.five_hour),meter(a.weekly));
     else {
@@ -294,7 +307,7 @@
   function accounts() {
     if (panel.source_error) main.append(el("p","hint error",panel.source_error));
     const q = search.value.trim().toLowerCase();
-    const result = (panel.accounts || []).filter(a => !q || [a.label,a.plan].some(s => s?.toLowerCase().includes(q)));
+    const result = (panel.accounts || []).filter(a => !q || [a.label,a.note,a.plan].some(s => s?.toLowerCase().includes(q)));
     if (!result.length) main.append(el("p","empty",q ? "没有匹配的账号" : "暂无账号"));
     for (const a of result) main.append(accountCard(a,!!q));
   }
@@ -327,16 +340,15 @@
     const entries = (panel.settings || []).flatMap(item => item.children || [item]);
     const action = op => entries.find(item => item.action===op);
     const magpie = panel.source==="magpie";
-    const source = select("账号来源",[["source:local","Tide 本地"],["source:magpie","喜鹊同步"]],magpie?"source:magpie":"source:local");
-    source.options[1].disabled = !panel.magpie_available;
-    group("账号",setting("账号来源","display",source));
+    const source = toggle("同步喜鹊账号",magpie,magpie?"source:local":"source:magpie",!magpie && !panel.magpie_available);
+    group("账号",setting("同步喜鹊账号","refresh",source));
     if (panel.source_error) main.append(el("p","hint error",panel.source_error));
-    else if (!panel.magpie_available) main.append(el("p","hint muted","未检测到喜鹊。"));
-    else if (magpie) main.append(el("p","hint muted","与喜鹊共用账号，授权一次即可。用卡由喜鹊管理。刷新可能同时查询喜鹊的其他服务额度。"));
-    if (!magpie && panel.reset) resetSettings(panel.reset);
+    else if (!panel.magpie_available) main.append(el("p","hint muted","未检测到喜鹊，本地账号可正常使用。"));
+    else if (magpie) main.append(el("p","hint muted","喜鹊额度快照与本地账号一起显示，备注仅保存在 Tide。刷新时可能同时查询喜鹊的其他服务额度。"));
+    if (panel.reset) resetSettings(panel.reset);
     const general = [];
     if (action("sync")) general.push(setting(action("sync").title,"refresh","sync"));
-    if (action("balance")) general.push(setting("悬浮条显示点数","bar",toggle("悬浮条显示点数",action("balance").checked,"balance")));
+    if (action("balance")) general.push(setting("胶囊及托盘显示点数","bar",toggle("胶囊及托盘显示点数",action("balance").checked,"balance")));
     const startup = prefs.startup==="已开启";
     general.push(startup || prefs.startup==="已关闭" ?
       setting("登录时启动","power",toggle("登录时启动",startup,startup?"startup-off":"startup-on")) :
@@ -344,12 +356,18 @@
     group("通用",...general);
     const widget = model.widget;
     if (widget) {
-      const position = row(button("任务栏左侧","link","widget-left"),button("右侧","link","widget-right"));
-      const appearance = select("悬浮条背景",[["widget-readable","清晰"],["widget-translucent","半透明"]],
-        widget.appearance==="translucent"?"widget-translucent":"widget-readable");
-      group("悬浮条",setting("显示悬浮条","bar",toggle("显示悬浮条",!widget.hidden,"widget-toggle")),
-        setting("固定当前位置","move",toggle("固定当前位置",widget.locked,"widget-lock")),
-        setting("移动到","display",position),setting("背景","bar",appearance));
+      const controls=[setting("显示悬浮球","bar",toggle("显示悬浮球",!widget.hidden,"widget-toggle"))];
+      if (!widget.hidden) {
+        const style = select("悬浮球样式",[["widget-ring","圆环"],["widget-capsule","胶囊"],["widget-minimal","极简"]],
+          "widget-"+widget.style);
+        const position = row(button("屏幕左侧","link","widget-left"),button("右侧","link","widget-right"));
+        const appearance = select("悬浮球透明度",[["widget-readable","清晰"],["widget-translucent","半透明"]],
+          widget.appearance==="translucent"?"widget-translucent":"widget-readable");
+        controls.push(setting("样式","bar",style),setting("透明度","bar",appearance),
+          setting("固定当前位置","move",toggle("固定当前位置",widget.locked,"widget-lock")),
+          setting("移动到","display",position));
+      }
+      group("悬浮球",...controls);
     }
     group("关于 Tide",setting("检查更新","download","check-release:1.0","v1.0"),setting("GitHub","link","github"));
   }

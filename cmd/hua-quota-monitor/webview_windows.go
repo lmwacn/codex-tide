@@ -37,10 +37,10 @@ var panelQueued atomic.Bool
 var winPanel webPanel
 
 type webPanel struct {
-	hwnd           uintptr
-	browser        *edge.Chromium
-	nonce          string
-	ready, loading bool
+	hwnd                    uintptr
+	browser                 *edge.Chromium
+	nonce                   string
+	ready, loading, closing bool
 }
 
 func updateWindowsPanel(encoded string) {
@@ -85,8 +85,9 @@ func (p *webPanel) message(message string) {
 	case "ready":
 		p.ready = true
 		panelRender()
+		p.animate(true)
 	case "close":
-		trayUser.NewProc("ShowWindow").Call(p.hwnd, 0)
+		p.hide()
 	default:
 		go handleMenuAction(action)
 	}
@@ -157,7 +158,45 @@ func (p *webPanel) create(x, y int) error {
 	return nil
 }
 
-func showWindowsPanel(x, y int) {
+func panelOrigin(anchor, work trayRect, w, h, gap int32) trayPoint {
+	x := anchor.Left + (anchor.Right-anchor.Left-w)/2
+	y := anchor.Top + (anchor.Bottom-anchor.Top-h)/2
+	switch {
+	case anchor.Top-h-gap >= work.Top && (anchor.Bottom-anchor.Top <= 1 || work.Bottom-anchor.Bottom < min(anchor.Left-work.Left, work.Right-anchor.Right)):
+		y = anchor.Top - h - gap
+	case anchor.Bottom+h+gap <= work.Bottom && (anchor.Bottom-anchor.Top <= 1 || anchor.Top-work.Top < min(anchor.Left-work.Left, work.Right-anchor.Right)):
+		y = anchor.Bottom + gap
+	case anchor.Right+w+gap <= work.Right && anchor.Left-work.Left <= work.Right-anchor.Right:
+		x = anchor.Right + gap
+	case anchor.Left-w-gap >= work.Left:
+		x = anchor.Left - w - gap
+	case anchor.Top-h-gap >= work.Top:
+		y = anchor.Top - h - gap
+	default:
+		y = anchor.Bottom + gap
+	}
+	return trayPoint{max(work.Left+6, min(x, work.Right-w-6)), max(work.Top+6, min(y, work.Bottom-h-6))}
+}
+
+const panelCloseTimer = 11
+
+func (p *webPanel) animate(open bool) {
+	if p.ready {
+		p.browser.Eval(fmt.Sprintf("if(window.tidePage==='%s')window.tideTransition?.(%t)", p.nonce, open))
+	}
+}
+
+func (p *webPanel) hide() {
+	if p.closing {
+		return
+	}
+	p.closing = true
+	p.animate(false)
+	trayUser.NewProc("SetTimer").Call(p.hwnd, panelCloseTimer, 105, 0)
+}
+
+func showWindowsPanel(anchor trayRect) {
+	x, y := int(anchor.Left), int(anchor.Top)
 	if winPanel.loading {
 		return
 	}
@@ -171,16 +210,13 @@ func showWindowsPanel(x, y int) {
 		}
 	}
 	hwnd := panelHWND.Load()
-	r := trayRect{int32(x), int32(y), int32(x + 1), int32(y + 1)}
-	monitor, _, _ := trayUser.NewProc("MonitorFromRect").Call(uintptr(unsafe.Pointer(&r)), 2)
-	info := struct {
-		Size         uint32
-		Bounds, Work trayRect
-		Flags        uint32
-	}{}
-	info.Size = uint32(unsafe.Sizeof(info))
-	if ok, _, _ := trayUser.NewProc("GetMonitorInfoW").Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
+	info, ok := monitorAt(anchor)
+	if !ok {
 		return
+	}
+	if winPanel.closing {
+		winPanel.closing = false
+		trayUser.NewProc("KillTimer").Call(hwnd, panelCloseTimer)
 	}
 	// 先移动到目标显示器，再按该屏幕的 DPI 计算可见区域。
 	trayUser.NewProc("SetWindowPos").Call(hwnd, ^uintptr(0), uintptr(x), uintptr(y), 0, 0, 0x11)
@@ -194,11 +230,8 @@ func showWindowsPanel(x, y int) {
 	work := info.Work
 	w := min(scale(360), int(work.Right-work.Left)-12)
 	h := min(scale(580), int(work.Bottom-work.Top)-12)
-	left := max(int(work.Left)+6, min(x-w/2, int(work.Right)-w-6))
-	top := y - h - scale(10)
-	if top < int(work.Top)+6 {
-		top = min(y+scale(10), int(work.Bottom)-h-6)
-	}
+	origin := panelOrigin(anchor, work, int32(w), int32(h), int32(scale(10)))
+	left, top := origin.X, origin.Y
 	region, _, _ := trayGDI.NewProc("CreateRoundRectRgn").Call(0, 0, uintptr(w+1), uintptr(h+1), uintptr(scale(22)), uintptr(scale(22)))
 	if region != 0 {
 		if ok, _, _ := trayUser.NewProc("SetWindowRgn").Call(hwnd, region, 1); ok == 0 {
@@ -210,6 +243,7 @@ func showWindowsPanel(x, y int) {
 	winPanel.browser.Resize()
 	winPanel.browser.Focus()
 	panelRender()
+	winPanel.animate(true)
 }
 
 func panelProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
@@ -219,11 +253,20 @@ func panelProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		panelRender()
 		return 0
 	case 0x10:
-		trayUser.NewProc("ShowWindow").Call(hwnd, 0)
+		winPanel.hide()
 		return 0
 	case 0x06:
 		if hwnd == winPanel.hwnd && wp&0xffff == 0 {
-			trayUser.NewProc("ShowWindow").Call(hwnd, 0)
+			winPanel.hide()
+		}
+	case 0x113:
+		if wp == panelCloseTimer {
+			trayUser.NewProc("KillTimer").Call(hwnd, wp)
+			if winPanel.closing {
+				trayUser.NewProc("ShowWindow").Call(hwnd, 0)
+				winPanel.closing = false
+			}
+			return 0
 		}
 	case 5:
 		if hwnd == winPanel.hwnd && winPanel.browser != nil {

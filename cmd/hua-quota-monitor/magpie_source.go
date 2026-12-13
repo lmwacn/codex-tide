@@ -72,7 +72,7 @@ func fetchMagpie(ctx context.Context) ([]profile, map[string]quotaResult, error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "quota", "--json")
+	cmd := exec.CommandContext(ctx, bin, "accounts", "codex", "--json")
 	configureCodexProcess(cmd)
 	raw, err := cmd.Output()
 	if err != nil {
@@ -85,6 +85,8 @@ func fetchMagpie(ctx context.Context) ([]profile, map[string]quotaResult, error)
 }
 
 type magpieCard struct {
+	Agent, Lapsed                                                  string
+	Active                                                         bool
 	Provider, Kind, User, Alias, Pin, Plan, From, Error, ReadError string
 	ReadAt, AsOf, LastServedAt                                     time.Time
 	ReadDeferred                                                   bool
@@ -109,6 +111,10 @@ func parseMagpieQuota(raw []byte) ([]profile, map[string]quotaResult, error) {
 	var accounts []profile
 	results := make(map[string]quotaResult)
 	for _, card := range cards {
+		if card.Agent == "codex" {
+			card.Provider = "codex"
+			card.Kind = "subscription"
+		}
 		if card.Provider != "codex" || card.Kind != "subscription" || card.From != "" {
 			continue
 		}
@@ -131,7 +137,11 @@ func parseMagpieQuota(raw []byte) ([]profile, map[string]quotaResult, error) {
 		if label == "" {
 			label = "Codex " + name[7:13]
 		}
-		accounts = append(accounts, profile{Name: name, ID: name, Label: label})
+		p := profile{Name: name, ID: name, Label: label, Magpie: true, MailKey: mailKey(card.User), Active: card.Active}
+		if strings.Contains(card.User, "@") && card.Lapsed == "" {
+			p.SwitchUser = strings.TrimSpace(card.User)
+		}
+		accounts = append(accounts, p)
 		results[name] = card.result()
 	}
 	return accounts, results, nil

@@ -47,7 +47,7 @@ func (c *menuController) resetAction(operation, name string) bool {
 	c.mu.Unlock()
 	original := next.Reset
 	r := &next.Reset
-	if next.Source != "local" || (r.Blocked != "" && !(operation == "reset-enable" && r.Enabled)) {
+	if r.Blocked != "" && !(operation == "reset-enable" && r.Enabled) {
 		return true
 	}
 	switch operation {
@@ -142,7 +142,7 @@ func (c *menuController) manualReset(name string) {
 }
 
 func (c *menuController) resetReadyLocked(p profile, s resetSettings) bool {
-	if c.monitor.Source != "local" || c.monitor.Reset != s || c.monitorErr != nil || s.Blocked != "" || c.mutating || c.loginCancel != nil || p.ID == "" || p.Path == "" || p.Err != nil {
+	if p.Magpie || c.monitor.Reset != s || c.monitorErr != nil || s.Blocked != "" || c.mutating || c.loginCancel != nil || p.ID == "" || p.Path == "" || p.Err != nil {
 		return false
 	}
 	for _, item := range c.profiles {
@@ -156,9 +156,9 @@ func (c *menuController) resetReadyLocked(p profile, s resetSettings) bool {
 func (c *menuController) autoReset(profiles []profile, results map[string]quotaResult) {
 	c.mu.Lock()
 	s := c.monitor.Reset
-	local := c.monitor.Source == "local"
+
 	c.mu.Unlock()
-	if !local || !s.Enabled || s.Blocked != "" {
+	if !s.Enabled || s.Blocked != "" {
 		return
 	}
 	refresh := false

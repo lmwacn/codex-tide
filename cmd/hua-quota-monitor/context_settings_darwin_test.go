@@ -10,6 +10,7 @@ import (
 )
 
 func TestContextSettingsPanel(t *testing.T) { runAppKitTest(t, "context_settings") }
+func TestFloatingOrb(t *testing.T)          { runAppKitTest(t, "floating") }
 func TestEditShortcuts(t *testing.T)        { runAppKitTest(t, "edit_shortcuts") }
 
 func runAppKitTest(t *testing.T, name string) {
@@ -23,7 +24,7 @@ func runAppKitTest(t *testing.T, name string) {
 	}
 	binary := filepath.Join(dir, name)
 	cmd := exec.Command("clang", "-I.", "-I"+dir, "-framework", "Cocoa", "-framework", "QuartzCore",
-		"testdata/"+name+".m", "-o", binary)
+		"testdata/"+name+".m", "floating_darwin.m", "-o", binary)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("编译 AppKit 控件失败 %v\n%s", err, out)
 	}

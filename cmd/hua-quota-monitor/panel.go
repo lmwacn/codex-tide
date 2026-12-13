@@ -22,6 +22,8 @@ type panelWindow struct {
 }
 
 type panelAccount struct {
+	Note         string        `json:"note,omitempty"`
+	Magpie       bool          `json:"magpie,omitempty"`
 	Name         string        `json:"name"`
 	Label        string        `json:"label"`
 	Plan         string        `json:"plan,omitempty"`
@@ -198,7 +200,9 @@ func (c *menuController) panelModelLocked(selected string, additions, settings [
 		}
 		panel.HasError = panel.HasError || result.Err != nil
 		account := panelAccountFor(item, result, selected)
-		account.Actions = monitorActions(item, selected, result, c.monitor.Source)
+		account.Note = c.monitor.note(item)
+		account.Magpie = item.Magpie || item.Linked != ""
+		account.Actions = c.monitorActions(item, selected, result)
 		account.ResumeAuth = c.loginTarget != "" && c.loginTarget == item.Name && c.loginURL != ""
 		panel.Accounts = append(panel.Accounts, account)
 	}

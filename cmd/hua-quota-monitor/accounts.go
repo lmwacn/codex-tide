@@ -19,6 +19,8 @@ import (
 )
 
 type profile struct {
+	Magpie                       bool
+	MailKey, Linked, SwitchUser  string
 	Name, Label, Path, ID, Email string
 	Active, Selected             bool
 	Err                          error

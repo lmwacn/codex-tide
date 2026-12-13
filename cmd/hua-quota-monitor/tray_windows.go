@@ -72,12 +72,14 @@ type widgetPreferences struct {
 	Y          int32  `json:"y"`
 	Locked     bool   `json:"locked"`
 	Hidden     bool   `json:"hidden"`
+	Style      string `json:"style"`
 	Appearance string `json:"appearance"`
 }
 
 type trayModel struct {
-	Title string      `json:"title"`
-	Items []menuEntry `json:"items"`
+	Remaining *int        `json:"remaining"`
+	Title     string      `json:"title"`
+	Items     []menuEntry `json:"items"`
 }
 
 // 窗口、菜单和 GDI 对象仅由消息循环线程持有。
@@ -89,6 +91,9 @@ type widgetWindow struct {
 	prefs                         widgetPreferences
 	pressed, dragging, registered bool
 	origin, offset                trayPoint
+	hovered, fullScreen           bool
+	alpha                         int
+	ring                          []uint32
 }
 
 func trayText(value string) *uint16 {
@@ -135,12 +140,12 @@ func updateNative(encoded string) {
 func windowsWidgetState() map[string]any {
 	p := traySettings.Load()
 	if p == nil {
-		p = &widgetPreferences{Locked: true, Appearance: "readable"}
+		p = &widgetPreferences{Style: "ring", Appearance: "readable"}
 	}
-	return map[string]any{"locked": p.Locked, "hidden": p.Hidden, "appearance": p.Appearance}
+	return map[string]any{"style": p.Style, "locked": p.Locked, "hidden": p.Hidden, "appearance": p.Appearance}
 }
 
-var widgetCommands = []string{"widget-toggle", "widget-lock", "widget-left", "widget-right", "widget-readable", "widget-translucent"}
+var widgetCommands = []string{"widget-toggle", "widget-lock", "widget-left", "widget-right", "widget-ring", "widget-minimal", "widget-capsule", "widget-readable", "widget-translucent"}
 
 func windowsWidgetAction(op string) bool {
 	for index, command := range widgetCommands {
@@ -163,10 +168,10 @@ func (t *widgetWindow) publish(save bool) {
 			err = writePrivate(widgetFile(), raw)
 		}
 		if err != nil {
-			go displayMessage("悬浮条设置保存失败", err.Error())
+			go displayMessage("悬浮球设置保存失败", err.Error())
 		}
 	}
-	// 保证悬浮条设置刷新不会用上一帧替换刚到达的账号状态。
+	// 保证悬浮球设置刷新不会用上一帧替换刚到达的账号状态。
 	trayModels.Lock()
 	if model := trayLast.Load(); model != nil {
 		updateWindowsPanel(*model)
@@ -219,7 +224,7 @@ func (t *widgetWindow) register() {
 	if t.registered {
 		trayUser.NewProc("KillTimer").Call(t.hwnd, 1)
 	} else {
-		// 登录时 Explorer 可能尚未创建任务栏，先保留悬浮条入口。
+		// 登录时 Explorer 可能尚未创建任务栏，先保留悬浮球入口。
 		trayUser.NewProc("SetTimer").Call(t.hwnd, 1, 3000, 0)
 	}
 	t.show()
@@ -227,7 +232,7 @@ func (t *widgetWindow) register() {
 
 func (t *widgetWindow) show() {
 	var mode uintptr = 4
-	if t.prefs.Hidden && t.registered {
+	if (t.prefs.Hidden || t.fullScreen) && t.registered {
 		mode = 0
 	}
 	trayUser.NewProc("ShowWindow").Call(t.hwnd, mode)
@@ -239,14 +244,14 @@ func (t *widgetWindow) refresh() {
 	if encoded == nil {
 		return
 	}
-	previous := t.model.Title
+	previous := t.model
 	var next trayModel
 	if err := json.Unmarshal([]byte(*encoded), &next); err != nil {
 		go displayMessage("Tide 无法读取菜单数据", err.Error())
 		return
 	}
 	t.model = next
-	if previous != t.model.Title {
+	if previous.Title != t.model.Title || previous.percent() != t.model.percent() {
 		t.layout()
 		if t.registered && !t.notify(1) {
 			t.register()
@@ -284,24 +289,24 @@ func (t *widgetWindow) run() error {
 		ClassExtra, WindowExtra            int32
 		Instance, Icon, Cursor, Background uintptr
 		Menu, Name                         *uint16
-	}{Proc: syscall.NewCallback(trayWindowProc), Instance: instance, Icon: t.icon, Name: trayClass}
+	}{Style: 8, Proc: syscall.NewCallback(trayWindowProc), Instance: instance, Icon: t.icon, Name: trayClass}
 	if id, _, err := trayUser.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&class))); id == 0 {
 		return err
 	}
 	message, _, _ := trayUser.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(trayText("TaskbarCreated"))))
 	t.taskbarCreated = uint32(message)
-	t.prefs = widgetPreferences{Locked: true, Appearance: "readable"}
 	saved, err := readRegular(widgetFile())
 	if err == nil {
 		err = json.Unmarshal(saved, &t.prefs)
 	}
-	if err != nil && !os.IsNotExist(err) {
-		t.prefs = widgetPreferences{Locked: true, Appearance: "readable"}
-		go displayMessage("无法读取悬浮条设置", err.Error())
+	if err != nil {
+		t.prefs = widgetPreferences{Style: "ring"}
+		if !os.IsNotExist(err) {
+			go displayMessage("无法读取悬浮球设置", err.Error())
+		}
 	}
-	if t.prefs.Appearance != "translucent" {
-		t.prefs.Appearance = "readable"
-	}
+	t.prefs.normalize()
+	savedX, savedY := t.prefs.X, t.prefs.Y
 	t.model.Title = "—"
 	// 无边框、置顶、可调透明度且不出现在任务切换列表。
 	hwnd, _, createErr := trayUser.NewProc("CreateWindowExW").Call(0x80088, uintptr(unsafe.Pointer(trayClass)), uintptr(unsafe.Pointer(trayText("Tide"))), 0x80000000, 0, 0, 128, 32, 0, 0, instance, 0)
@@ -321,8 +326,10 @@ func (t *widgetWindow) run() error {
 	if err != nil {
 		t.place(false)
 	} else {
-		t.move(t.prefs.X, t.prefs.Y)
+		t.move(savedX, savedY)
 	}
+	t.fullScreen = t.covered()
+	trayUser.NewProc("SetTimer").Call(t.hwnd, widgetScreenTimer, 800, 0)
 	t.publish(false)
 	t.register()
 	var msg trayMessage
@@ -376,8 +383,20 @@ func trayWindowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case trayQuit:
 		trayUser.NewProc("DestroyWindow").Call(hwnd)
 	case 0x113:
-		if wp == 1 {
+		switch wp {
+		case 1:
 			t.register()
+		case widgetClickTimer:
+			trayUser.NewProc("KillTimer").Call(hwnd, wp)
+			if visible, _, _ := trayUser.NewProc("IsWindowVisible").Call(panelHWND.Load()); visible != 0 && !winPanel.closing {
+				winPanel.hide()
+			} else {
+				showWindowsPanel(t.anchor())
+			}
+		case widgetScreenTimer:
+			t.screenChanged()
+		case widgetFadeTimer:
+			t.fade(false)
 		}
 	case 0x10:
 		go handleMenuAction("quit")
@@ -396,12 +415,21 @@ func trayWindowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		cursor, _, _ := trayUser.NewProc("LoadCursorW").Call(0, cursorID)
 		trayUser.NewProc("SetCursor").Call(cursor)
 		return 1
+	case 0x21:
+		// 点击悬浮球时先保留面板焦点，单击与双击由定时器区分。
+		return 3
 	case 0x201:
 		t.origin = trayCursor()
 		t.offset = trayPoint{t.origin.X - t.prefs.X, t.origin.Y - t.prefs.Y}
 		t.pressed, t.dragging = true, false
 		trayUser.NewProc("SetCapture").Call(hwnd)
+	case 0x203:
+		trayUser.NewProc("KillTimer").Call(hwnd, widgetClickTimer)
+		go handleMenuAction("refresh")
+	case 0x2a3:
+		t.hover(false)
 	case 0x200:
+		t.hover(true)
 		if t.pressed && !t.prefs.Locked {
 			p := trayCursor()
 			dx, dy := p.X-t.origin.X, p.Y-t.origin.Y
@@ -416,9 +444,12 @@ func trayWindowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			t.pressed, t.dragging = false, false
 			trayUser.NewProc("ReleaseCapture").Call()
 			if moved {
+				t.snap()
+				t.hover(false)
 				t.publish(true)
 			} else {
-				t.open()
+				delay, _, _ := trayUser.NewProc("GetDoubleClickTime").Call()
+				trayUser.NewProc("SetTimer").Call(hwnd, widgetClickTimer, delay, 0)
 			}
 		}
 	case 0x215:
@@ -440,7 +471,7 @@ func trayDef(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 func (t *widgetWindow) open() {
 	p := trayCursor()
-	showWindowsPanel(int(p.X), int(p.Y))
+	showWindowsPanel(trayRect{p.X, p.Y, p.X + 1, p.Y + 1})
 }
 
 func (t *widgetWindow) scale(v int32) int32 { return (v*t.dpi + 48) / 96 }
@@ -453,7 +484,11 @@ func (t *widgetWindow) layout() {
 			t.dpi = int32(n)
 		}
 	}
-	font, _, _ := trayGDI.NewProc("CreateFontW").Call(uintptr(-t.scale(14)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(trayText("Microsoft YaHei UI"))))
+	fontSize := int32(14)
+	if t.prefs.Style == "ring" && t.model.percent() == "100%" {
+		fontSize = 12
+	}
+	font, _, _ := trayGDI.NewProc("CreateFontW").Call(uintptr(-t.scale(fontSize)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(trayText("Microsoft YaHei UI"))))
 	if t.font != 0 {
 		trayGDI.NewProc("DeleteObject").Call(t.font)
 	}
@@ -464,21 +499,24 @@ func (t *widgetWindow) layout() {
 	trayUser.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(trayText(t.model.Title))), ^uintptr(0), uintptr(unsafe.Pointer(&text)), 0xC20)
 	trayGDI.NewProc("SelectObject").Call(dc, old)
 	trayUser.NewProc("ReleaseDC").Call(t.hwnd, dc)
-	t.width = max(t.scale(76), text.Right+t.scale(45))
-	t.height = t.scale(32)
+	t.ring = nil
+	switch t.prefs.Style {
+	case "ring":
+		t.width, t.height = t.scale(52), t.scale(52)
+	case "minimal":
+		t.width, t.height = t.scale(58), t.scale(28)
+	default:
+		t.width, t.height = max(t.scale(76), text.Right+t.scale(45)), t.scale(32)
+	}
 	t.move(t.prefs.X, t.prefs.Y)
-	radius := uintptr(t.scale(14))
+	radius := uintptr(t.height)
 	region, _, _ := trayGDI.NewProc("CreateRoundRectRgn").Call(0, 0, uintptr(t.width+1), uintptr(t.height+1), radius, radius)
 	if region != 0 {
 		if ok, _, _ := trayUser.NewProc("SetWindowRgn").Call(t.hwnd, region, 1); ok == 0 {
 			trayGDI.NewProc("DeleteObject").Call(region)
 		}
 	}
-	alpha := uintptr(255)
-	if t.prefs.Appearance == "translucent" {
-		alpha = 209
-	}
-	trayUser.NewProc("SetLayeredWindowAttributes").Call(t.hwnd, 0, alpha, 2)
+	t.fade(true)
 	trayUser.NewProc("InvalidateRect").Call(t.hwnd, 0, 1)
 }
 
@@ -493,6 +531,10 @@ func (t *widgetWindow) paint() {
 	dc, _, _ := trayUser.NewProc("BeginPaint").Call(t.hwnd, uintptr(unsafe.Pointer(&ps)))
 	defer trayUser.NewProc("EndPaint").Call(t.hwnd, uintptr(unsafe.Pointer(&ps)))
 	rect := trayRect{Right: t.width, Bottom: t.height}
+	if t.prefs.Style != "capsule" {
+		t.paintBall(dc, rect)
+		return
+	}
 	brush, _, _ := trayGDI.NewProc("CreateSolidBrush").Call(0x382b22)
 	trayUser.NewProc("FillRect").Call(dc, uintptr(unsafe.Pointer(&rect)), brush)
 	trayGDI.NewProc("DeleteObject").Call(brush)
@@ -512,34 +554,26 @@ func (t *widgetWindow) paint() {
 
 func (t *widgetWindow) move(x, y int32) {
 	r := trayRect{Left: x, Top: y, Right: x + t.width, Bottom: y + t.height}
-	h, _, _ := trayUser.NewProc("MonitorFromRect").Call(uintptr(unsafe.Pointer(&r)), 2)
-	var info struct {
-		Size         uint32
-		Bounds, Work trayRect
-		Flags        uint32
-	}
-	info.Size = uint32(unsafe.Sizeof(info))
-	if ok, _, _ := trayUser.NewProc("GetMonitorInfoW").Call(h, uintptr(unsafe.Pointer(&info))); ok != 0 {
-		// 使用完整屏幕范围，允许用户放在任务栏上。
-		x = max(info.Bounds.Left, min(x, info.Bounds.Right-t.width))
-		y = max(info.Bounds.Top, min(y, info.Bounds.Bottom-t.height))
+	if m, ok := monitorAt(r); ok {
+		bounds := m.Work
+		if t.prefs.Style == "capsule" {
+			bounds = m.Bounds
+		}
+		x = max(bounds.Left, min(x, bounds.Right-t.width))
+		y = max(bounds.Top, min(y, bounds.Bottom-t.height))
 	}
 	t.prefs.X, t.prefs.Y = x, y
 	trayUser.NewProc("SetWindowPos").Call(t.hwnd, ^uintptr(0), uintptr(x), uintptr(y), uintptr(t.width), uintptr(t.height), 0x10)
 }
 
 func (t *widgetWindow) place(left bool) {
-	h, _, _ := trayUser.NewProc("FindWindowW").Call(uintptr(unsafe.Pointer(trayText("Shell_TrayWnd"))), 0)
-	var r trayRect
-	if ok, _, _ := trayUser.NewProc("GetWindowRect").Call(h, uintptr(unsafe.Pointer(&r))); ok == 0 || r.Bottom-r.Top > r.Right-r.Left {
-		trayUser.NewProc("SystemParametersInfoW").Call(48, 0, uintptr(unsafe.Pointer(&r)), 0)
-		r.Top = r.Bottom - t.height
+	if m, ok := monitorAt(t.anchor()); ok {
+		x := m.Work.Right - t.width - t.scale(8)
+		if left {
+			x = m.Work.Left + t.scale(8)
+		}
+		t.move(x, m.Work.Top+(m.Work.Bottom-m.Work.Top-t.height)/2)
 	}
-	x := r.Right - t.width - t.scale(340)
-	if left {
-		x = r.Left + t.scale(90)
-	}
-	t.move(max(r.Left, x), r.Top+max(0, (r.Bottom-r.Top-t.height)/2))
 }
 
 func (t *widgetWindow) adjust(op string) {
@@ -552,6 +586,9 @@ func (t *widgetWindow) adjust(op string) {
 	case "widget-left", "widget-right":
 		t.place(op == "widget-left")
 		t.prefs.Hidden = false
+	case "widget-ring", "widget-minimal", "widget-capsule":
+		t.prefs.Style = strings.TrimPrefix(op, "widget-")
+		t.layout()
 	case "widget-readable", "widget-translucent":
 		t.prefs.Appearance = strings.TrimPrefix(op, "widget-")
 		t.layout()
@@ -595,20 +632,23 @@ func trayMenu(entries []menuEntry, actions *[]string) uintptr {
 }
 
 func (t *widgetWindow) menu() {
-	lock, visibility := "移动悬浮条", "隐藏悬浮条"
+	lock, visibility := "解除位置锁定", "隐藏悬浮球"
 	if !t.prefs.Locked {
 		lock = "固定当前位置"
 	}
 	if t.prefs.Hidden {
-		visibility = "显示悬浮条"
+		visibility = "显示悬浮球"
 	}
 	widget := []menuEntry{
 		action(visibility, "widget-toggle"), action(lock, "widget-lock"),
-		action("移到任务栏左侧", "widget-left"), action("移到任务栏右侧", "widget-right"), divider(),
+		action("移到屏幕左侧", "widget-left"), action("移到屏幕右侧", "widget-right"), divider(),
+		{Title: "圆环", Action: "widget-ring", Checked: t.prefs.Style == "ring"},
+		{Title: "胶囊", Action: "widget-capsule", Checked: t.prefs.Style == "capsule"},
+		{Title: "极简", Action: "widget-minimal", Checked: t.prefs.Style == "minimal"}, divider(),
 		{Title: "清晰背景", Action: "widget-readable", Checked: t.prefs.Appearance == "readable"},
 		{Title: "半透明背景", Action: "widget-translucent", Checked: t.prefs.Appearance == "translucent"},
 	}
-	items := []menuEntry{action("打开 Tide", "tray-open"), {Title: "悬浮条", Children: widget}, divider()}
+	items := []menuEntry{action("打开 Tide", "tray-open"), {Title: "悬浮球", Children: widget}, divider()}
 	items = append(items, t.model.Items...)
 	if len(t.model.Items) == 0 {
 		items = append(items, action("退出 Tide", "quit"))

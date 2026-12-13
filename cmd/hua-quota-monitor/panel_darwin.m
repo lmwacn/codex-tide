@@ -1,5 +1,6 @@
 #import <QuartzCore/QuartzCore.h>
 #import "panel.h"
+#import "floating.h"
 #include "_cgo_export.h"
 
 // 菜单栏应用没有标准“编辑”菜单，交给正在编辑此字段的系统文本编辑器处理。
@@ -372,6 +373,11 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 
 @interface QuotaPanelController () <NSPopoverDelegate, NSSearchFieldDelegate> {
     NSStatusBarButton *_button;
+    NSUserDefaults *_defaults;
+    TideOrb *_orb;
+    TideOrbPanel *_floatingPanel;
+    BOOL _observingFullScreen;
+    NSView *_anchor;
     NSPopover *_popover;
     NSDictionary *_model;
     NSScrollView *_scroll;
@@ -388,6 +394,10 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 @implementation QuotaPanelController
 
 - (instancetype)initWithButton:(NSStatusBarButton *)statusButton {
+    return [self initWithButton:statusButton defaults:NSUserDefaults.standardUserDefaults];
+}
+
+- (instancetype)initWithButton:(NSStatusBarButton *)statusButton defaults:(NSUserDefaults *)defaults {
     self = [super init];
     if (!self) return nil;
     _button = statusButton;
@@ -395,11 +405,21 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     _button.action = @selector(toggle:);
     [_button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
     _button.toolTip = @"查看所有账号额度";
+    _defaults = [defaults retain];
+    _orb = [[TideOrb alloc] initWithDefaults:_defaults];
+    _orb.target = self;
+    _orb.action = @selector(toggle:);
+    if (_button && [_defaults boolForKey:@"TideOrbEnabled"])
+        [self setOrbVisible:YES];
     return self;
 }
 
 - (void)dealloc {
     [self stopOutsideMonitoring];
+    [self setOrbVisible:NO];
+    [_floatingPanel release];
+    [_orb release];
+    [_defaults release];
     _popover.delegate = nil;
     [_popover close];
     [_popover release];
@@ -414,6 +434,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 }
 
 - (void)updateModel:(NSDictionary *)model {
+    [_orb updateRemaining:model[@"remaining"]];
     BOOL changed = ![_model[@"panel"] isEqual:model[@"panel"]];
     if (_model != model) {
         if (![_model[@"panel"][@"source"] isEqual:model[@"panel"][@"source"]]) {
@@ -479,7 +500,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
             [_popover close];
             return nil;
         }
-    } else if (event.window != panelWindow && event.window != _button.window) {
+    } else if (event.window != panelWindow && event.window != _button.window && event.window != _floatingPanel) {
         [_popover close];
     }
     return event;
@@ -509,11 +530,51 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 - (void)popoverDidClose:(NSNotification *)notification {
     [self stopOutsideMonitoring];
     _scroll = nil;
+    _anchor = nil;
     _page = 0;
     _search.stringValue = @"";
 }
 
-- (void)toggle:(NSStatusBarButton *)sender {
+static char OrbFullScreenContext;
+
+- (void)updateOrbVisibility {
+    if (!_observingFullScreen || (NSApp.currentSystemPresentationOptions & NSApplicationPresentationFullScreen)) {
+        if (_anchor == _orb) [_popover close];
+        [NSObject cancelPreviousPerformRequestsWithTarget:_orb];
+        [_floatingPanel orderOut:nil];
+    } else {
+        [_orb restorePosition];
+        [_floatingPanel orderFrontRegardless];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context == &OrbFullScreenContext) [self updateOrbVisibility];
+    else [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)setOrbVisible:(BOOL)visible {
+    if (visible == _observingFullScreen) return;
+    _observingFullScreen = visible;
+    if (visible) {
+        if (!_floatingPanel) _floatingPanel = [[TideOrbPanel alloc] initWithOrb:_orb];
+        [NSApp addObserver:self forKeyPath:@"currentSystemPresentationOptions" options:0 context:&OrbFullScreenContext];
+    } else {
+        [NSApp removeObserver:self forKeyPath:@"currentSystemPresentationOptions" context:&OrbFullScreenContext];
+    }
+    [self updateOrbVisibility];
+}
+
+- (void)orbWillMove:(TideOrb *)orb {
+    [_popover close];
+}
+
+- (void)orbMenu:(TideOrb *)orb {
+    [_popover close];
+    [self showMenu:_model[@"items"] from:orb belowButton:YES];
+}
+
+- (void)toggle:(NSButton *)sender {
     if (NSApp.currentEvent.type == NSEventTypeRightMouseUp) {
         [_popover close];
         [self showMenu:_model[@"items"] from:sender belowButton:NO];
@@ -523,6 +584,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         [_popover close];
         return;
     }
+    _anchor = sender;
     [self showPanel];
 }
 
@@ -536,7 +598,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     }
     _popover.animates = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     [self rebuild];
-    [_popover showRelativeToRect:_button.bounds ofView:_button preferredEdge:NSRectEdgeMinY];
+    NSView *anchor = _anchor ?: _button;
+    [_popover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:anchor == _orb ? _orb.popoverEdge : NSRectEdgeMinY];
     if (_popover.shown) [self startOutsideMonitoring];
 }
 
@@ -571,9 +634,9 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     if (_page == 0 && self.accounts.count >= 5) {
         if (!_search) {
             _search = [[TideSearchField alloc] initWithFrame:NSMakeRect(65,8,145,23)];
-            _search.placeholderString = @"搜索账号";
+            _search.placeholderString = @"搜索账号或备注";
             _search.delegate = self;
-            _search.accessibilityLabel = @"搜索账号名称或套餐";
+            _search.accessibilityLabel = @"搜索账号名称、备注或套餐";
         }
         [content addSubview:_search];
     } else if (self.accounts.count < 5) {
@@ -616,6 +679,18 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 
 - (void)settingAction:(NSButton *)sender {
     NSString *operation = [[sender.identifier copy] autorelease];
+    if ([operation isEqual:@"orb-enabled"]) {
+        BOOL enabled = sender.state == NSControlStateValueOn;
+        [_defaults setBool:enabled forKey:@"TideOrbEnabled"];
+        [self setOrbVisible:enabled];
+        if (_popover.shown) [self rebuild];
+        return;
+    }
+    if ([operation isEqual:@"orb-style"]) {
+        [_orb setOrbStyle:[(NSSegmentedControl *)sender selectedSegment]];
+        if (_popover.shown) [self rebuild];
+        return;
+    }
     // 勾选结果以落盘后收到的模型为准。
     if ([operation isEqual:@"reset-mode"]) {
         NSString *mode = _model[@"panel"][@"reset"][@"mode"];
@@ -666,7 +741,17 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
             icon.contentTintColor = NSColor.secondaryLabelColor;
             [card addSubview:icon];
         }
-        if ([op hasPrefix:@"startup-"] || [op isEqual:@"balance"] || ([op hasPrefix:@"reset-"] && entry[@"checked"])) {
+        if ([op isEqual:@"orb-style"]) {
+            label(card,name,NSMakeRect(38,row+6,73,18),[NSFont systemFontOfSize:13],NSColor.labelColor);
+            NSSegmentedControl *picker = [NSSegmentedControl segmentedControlWithLabels:@[@"圆形",@"胶囊",@"极简"]
+                trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(settingAction:)];
+            picker.selectedSegment = _orb.style;
+            picker.controlSize = NSControlSizeSmall;
+            picker.identifier = op;
+            picker.accessibilityLabel = name;
+            picker.frame = NSMakeRect(114,row+2,width-124,25);
+            [card addSubview:picker];
+        } else if ([op isEqual:@"orb-enabled"] || [op hasPrefix:@"startup-"] || [op isEqual:@"balance"] || ([op hasPrefix:@"reset-"] && entry[@"checked"]) || [op hasPrefix:@"source:"]) {
             NSSwitch *control = [[[NSSwitch alloc] initWithFrame:NSMakeRect(width-46,row+4,36,22)] autorelease];
             control.controlSize = NSControlSizeSmall;
             control.state = [entry[@"checked"] boolValue];
@@ -721,14 +806,16 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     }
     CGFloat y = 0;
     BOOL magpie = [panel[@"source"] isEqual:@"magpie"];
-    y = [self addSettingsGroup:@"监控来源" entries:@[
-        @{@"title":@"Tide 本地账号", @"symbol":@"person.crop.circle", @"action":@"source:local", @"checked":@(!magpie)},
-        @{@"title":@"喜鹊同步", @"symbol":@"bird.fill", @"action":@"source:magpie", @"checked":@(magpie),
-          @"disabled":@(![panel[@"magpie_available"] boolValue]), @"state":[panel[@"magpie_available"] boolValue] ? @"" : @"未检测到"}
+    BOOL available = [panel[@"magpie_available"] boolValue];
+    y = [self addSettingsGroup:@"账号" entries:@[
+        @{@"title":@"同步喜鹊账号", @"symbol":@"bird.fill", @"action":magpie ? @"source:local" : @"source:magpie",
+          @"checked":@(magpie), @"disabled":@(!available && !magpie)}
     ] to:document y:y];
     NSString *sourceError = panel[@"source_error"];
-    if (sourceError.length || magpie) {
-        NSString *hint = sourceError.length ? sourceError : @"与喜鹊共用账号，授权一次即可。用卡由喜鹊管理。刷新可能同时查询喜鹊的其他服务额度。";
+    if (sourceError.length || magpie || !available) {
+        NSString *hint = sourceError.length ? sourceError : (available
+            ? @"喜鹊额度快照与本地账号一起显示，备注仅保存在 Tide。刷新时可能同时查询喜鹊的其他服务额度。"
+            : @"未检测到喜鹊，本地账号可正常使用。");
         NSTextField *note = [NSTextField wrappingLabelWithString:hint];
         note.font = [NSFont systemFontOfSize:11];
         note.textColor = sourceError.length ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
@@ -738,7 +825,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         y += height + 6;
     }
     NSDictionary *reset = panel[@"reset"];
-    if (reset && !magpie) {
+    if (reset) {
         NSString *mode = reset[@"mode"];
         BOOL blocked = [reset[@"blocked"] length] > 0;
         NSMutableArray *options = [NSMutableArray arrayWithObject:
@@ -766,6 +853,11 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
             y += 21;
         }
     }
+    BOOL orbEnabled = [_defaults boolForKey:@"TideOrbEnabled"];
+    NSMutableArray *floating = [NSMutableArray arrayWithObject:@{@"title":@"显示桌面悬浮球",
+        @"action":@"orb-enabled", @"symbol":@"circle.dashed", @"checked":@(orbEnabled)}];
+    if (orbEnabled) [floating addObject:@{@"title":@"显示样式",@"action":@"orb-style",@"symbol":@"circle.grid.2x2"}];
+    y = [self addSettingsGroup:@"悬浮球" entries:floating to:document y:y];
     y = [self addSettingsGroup:@"通用" entries:other to:document y:y];
     NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     NSMutableArray *about = [NSMutableArray array];
@@ -878,7 +970,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         NSDictionary *account = accounts[i];
         NSView *card = document.subviews[i];
         card.hidden = query.length && ![account[@"label"] localizedCaseInsensitiveContainsString:query] &&
-            ![account[@"plan"] localizedCaseInsensitiveContainsString:query];
+            ![account[@"plan"] localizedCaseInsensitiveContainsString:query] &&
+            ![account[@"note"] localizedCaseInsensitiveContainsString:query];
         if (card.hidden) continue;
         for (NSView *control in card.subviews) {
             if ([control isKindOfClass:TideGrip.class]) control.hidden = query.length > 0;
@@ -900,30 +993,31 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     TideList *document = [[[TideList alloc] initWithFrame:NSMakeRect(0,0,width,0)] autorelease];
     document.controller = self;
     document.pinned = [[self.accounts firstObject][@"selected"] boolValue];
-    if (![panel[@"source"] isEqual:@"magpie"]) [document registerForDraggedTypes:@[AccountDragType]];
+    [document registerForDraggedTypes:@[AccountDragType]];
     CGFloat y = 0;
     for (NSDictionary *account in self.accounts) {
         BOOL dual = account[@"weekly"] && account[@"five_hour"];
         BOOL needsAuth = [account[@"auth_required"] boolValue];
         BOOL resumeAuth = [account[@"resume_auth"] boolValue];
-        BOOL hasStatus = [account[@"cached"] boolValue] || needsAuth;
+        NSMutableArray *meta = [NSMutableArray array];
+        if ([account[@"magpie"] boolValue]) [meta addObject:@"喜鹊"];
+        if ([account[@"cached"] boolValue]) [meta addObject:@"缓存"];
+        if (needsAuth) [meta addObject:@"需重新授权"];
+        if ([account[@"note"] length]) [meta addObject:account[@"note"]];
+        BOOL hasStatus = meta.count > 0;
         CGFloat tileY = hasStatus ? 54 : 35;
         CGFloat tileHeight = TileHeight;
         CGFloat baseHeight = tileY + tileHeight + 6;
         QuotaPanelView *row = panel_view(NSMakeRect(0, y, width, baseHeight));
         row.identifier = account[@"name"];
         NSString *name = account[@"label"];
-        NSMutableArray *meta = [NSMutableArray array];
         BOOL active = [account[@"active"] boolValue];
-
-        if ([account[@"cached"] boolValue]) [meta addObject:@"缓存"];
-        if (needsAuth) [meta addObject:@"需重新授权"];
         BOOL pinned = [account[@"selected"] boolValue];
         NSString *plan = account[@"plan"];
         CGFloat top = 8;
         row.fill = active ? [NSColor colorWithRed:0.93 green:0.96 blue:1 alpha:1] : [NSColor colorWithWhite:0.965 alpha:1];
         row.cornerRadius = 11;
-        BOOL draggable = !pinned && ![panel[@"source"] isEqual:@"magpie"];
+        BOOL draggable = !pinned;
         if (draggable) {
             TideGrip *grip = [[[TideGrip alloc] initWithFrame:NSMakeRect(4,6,20,24)] autorelease];
             grip.image = account_symbol(@"grip",NO);
@@ -1009,7 +1103,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         if (subtitle.length) {
             NSTextField *status = label(row, subtitle, NSMakeRect(14, 33, width - 28, 16),
                   [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
-            if (status.cell.cellSize.width <= NSWidth(status.frame)) status.toolTip = nil;
+            status.toolTip = status.cell.cellSize.width > NSWidth(status.frame) ? subtitle : nil;
+            row.accessibilityLabel = [row.accessibilityLabel stringByAppendingFormat:@"，%@", subtitle];
         }
         if (pinned) {
             NSImage *icon = account_symbol(@"pin",YES);
@@ -1048,7 +1143,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         [self filterAccounts:document];
     }
     NSString *status = @"等待首次刷新";
-    if ([panel[@"source_error"] length]) status = @"来源异常";
+    if ([panel[@"source_error"] length]) status = @"同步异常，详见设置";
     else if ([panel[@"updating"] boolValue]) status = @"正在刷新…";
     else if ([panel[@"updated"] length]) status = [@"更新于 " stringByAppendingString:panel[@"updated"]];
     if (![panel[@"source_error"] length]) {

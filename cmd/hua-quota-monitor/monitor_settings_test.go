@@ -29,17 +29,13 @@ func TestStandaloneMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Source = "magpie"
-	if err := c.saveMonitorLocked(next); err == nil {
-		t.Fatal("共享模式仍然自动用卡")
-	}
-	next.Reset.Enabled = false
 	if err := c.saveMonitorLocked(next); err != nil {
 		t.Fatal(err)
 	}
 	restored := menuController{store: store}
 	restored.loadMonitor()
-	if restored.monitor.Source != "magpie" || restored.monitorErr != nil || !restored.monitorAction("login", "") || restored.monitorAction("magpie-add", "") {
-		t.Fatal("喜鹊来源未恢复或仍允许本地授权")
+	if restored.monitor.Source != "magpie" || restored.monitorErr != nil || restored.monitorAction("login", "") || restored.monitorAction("magpie-add", "") {
+		t.Fatal("同步设置未恢复或无法本地授权")
 	}
 	path := filepath.Join(store.root, "monitor.json")
 	if err := writePrivate(path, []byte(`{"source":"local","reset":{"enabled":true}}`)); err != nil {
@@ -63,7 +59,7 @@ func TestSharedSourceDashboard(t *testing.T) {
 	c := menuController{store: store, profiles: profiles, results: results}
 	c.monitor.Source = "magpie"
 	for _, a := range c.panelModelLocked(profiles[0].Name, nil, nil).Accounts[0].Actions {
-		if a.Action != "open-magpie" {
+		if a.Action != "open-magpie" && !strings.HasPrefix(a.Action, "note:") && !strings.HasPrefix(a.Action, "switch-login:") {
 			t.Fatal("共享来源出现本地操作", a.Action)
 		}
 	}

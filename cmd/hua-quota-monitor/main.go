@@ -32,9 +32,10 @@ type menuEntry struct {
 }
 
 type menuModel struct {
-	Title string      `json:"title"`
-	Items []menuEntry `json:"items"`
-	Panel panelModel  `json:"panel"`
+	Remaining *int        `json:"remaining,omitempty"`
+	Title     string      `json:"title"`
+	Items     []menuEntry `json:"items"`
+	Panel     panelModel  `json:"panel"`
 }
 
 type menuController struct {
@@ -152,11 +153,10 @@ func run() error {
 		return controller.monitorErr
 	}
 	controller.services.shared = controller.sharedQuota
-	if controller.monitor.Source == "local" {
-		if err := store.bootstrap(); err != nil {
-			displayMessage("无法添加当前账号", err.Error())
-		}
+	if err := store.bootstrap(); err != nil {
+		displayMessage("无法添加当前账号", err.Error())
 	}
+	go controller.watchLogin()
 	go controller.poll(max(60*time.Second, *interval))
 	runNative()
 	return nil
@@ -195,31 +195,52 @@ func (c *menuController) refresh(all bool) {
 }
 
 func (c *menuController) fetch(all bool, generation uint64, source string) {
-	var profiles []profile
-	var err error
+	local, err := c.store.profiles(true)
 	results := make(map[string]quotaResult)
+	var remote []profile
+	var remoteErr error
+	var remoteResults map[string]quotaResult
+	var shared sync.WaitGroup
 	if source == "magpie" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		profiles, results, err = fetchMagpie(ctx)
-		if err == nil {
-			for _, p := range profiles {
-				r := results[p.Name]
-				if r.Usage != nil && !r.Cached {
+		shared.Add(1)
+		go func() {
+			defer shared.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			remote, remoteResults, remoteErr = fetchMagpie(ctx)
+			if remoteErr != nil {
+				var cacheErr error
+				remote, remoteResults, cacheErr = c.loadSnapshot()
+				remoteErr = errors.Join(remoteErr, cacheErr)
+				return
+			}
+			for _, p := range remote {
+				r := remoteResults[p.Name]
+				if r.Usage != nil && !r.Cached && r.Err == nil {
 					if e := c.quota.cache.record(p.ID, r); e != nil {
 						r.Err = e
-						results[p.Name] = r
+						remoteResults[p.Name] = r
 					}
 				}
 			}
+		}()
+	}
+	if err == nil {
+		c.mu.Lock()
+		pin := c.monitor.Pin
+		initial := len(c.profiles) == 0
+		c.mu.Unlock()
+		if initial {
+			c.showRecentProfiles(local, generation)
 		}
-	} else if profiles, err = c.store.profiles(true); err == nil {
-		c.showRecentProfiles(profiles, generation)
-		target := selectedProfile(profiles)
+		target := selectedProfile(local)
+		if containsProfile(local, pin) {
+			target = pin
+		}
 		var group sync.WaitGroup
 		var resultLock sync.Mutex
 		slots := make(chan struct{}, 3)
-		for _, item := range profiles {
+		for _, item := range local {
 			if !all && item.Name != target {
 				continue
 			}
@@ -236,34 +257,38 @@ func (c *menuController) fetch(all bool, generation uint64, source string) {
 		}
 		group.Wait()
 	}
+	shared.Wait()
+	for _, p := range remote {
+		if !containsProfile(local, p.Name) {
+			results[p.Name] = remoteResults[p.Name]
+		}
+	}
 	c.mu.Lock()
 	if generation == c.generation && err == nil {
-		if source == "magpie" {
-			for i := range profiles {
-				profiles[i].Selected = profiles[i].Name == c.monitor.Pin
-			}
-		}
-		c.profiles = append([]profile(nil), profiles...)
+		c.profiles = combineProfiles(local, remote, c.monitor.Pin)
 		for name, result := range results {
 			c.results[name] = result
 		}
 		for name := range c.results {
-			if !containsProfile(profiles, name) {
+			if !containsProfile(c.profiles, name) {
 				delete(c.results, name)
 			}
 		}
 	}
 	current := generation == c.generation
 	if current {
-		c.refreshError = err
+		c.refreshError = errors.Join(err, remoteErr)
+		if c.refreshError == nil {
+			c.refreshError = c.saveSnapshotLocked()
+		}
 	}
 	c.refreshing = false
 	again := c.pendingAll
 	c.pendingAll = false
 	c.renderLocked()
 	c.mu.Unlock()
-	if current && err == nil && source == "local" {
-		c.autoReset(profiles, results)
+	if current && err == nil {
+		c.autoReset(local, results)
 	}
 	if again {
 		c.refresh(true)
@@ -297,7 +322,7 @@ func (c *menuController) showRecentProfiles(profiles []profile, generation uint6
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation == c.generation {
-		c.profiles = append([]profile(nil), profiles...)
+		c.profiles = combineProfiles(profiles, nil, c.monitor.Pin)
 		for name, result := range recent {
 			c.results[name] = result
 		}
@@ -356,6 +381,15 @@ func windowText(window quotaWindow) string {
 		text += " · " + time.Unix(int64(*window.Reset), 0).Format("01-02 15:04") + " 重置"
 	}
 	return text
+}
+
+func remainingPercent(result quotaResult) *int {
+	summary := statusWindow(result.Windows, time.Now())
+	if summary == nil || summary.Fraction == nil {
+		return nil
+	}
+	percent := int(math.Round(*summary.Fraction * 100))
+	return &percent
 }
 
 func statusText(result quotaResult, showBalance bool) string {
@@ -469,10 +503,11 @@ func (c *menuController) renderLocked() {
 		details := accountDetails(result)
 		if item.Name == main {
 			model.Title = statusText(result, c.showBalance)
+			model.Remaining = remainingPercent(result)
 			model.Items = append([]menuEntry{line("顶栏主账号：" + item.Label)}, details...)
 		}
 		details = append(details, divider())
-		details = append(details, monitorActions(item, main, result, c.monitor.Source)...)
+		details = append(details, c.monitorActions(item, main, result)...)
 		accounts = append(accounts, menuEntry{Title: title, Children: details})
 	}
 	if c.refreshError != nil {
@@ -483,7 +518,7 @@ func (c *menuController) renderLocked() {
 	}
 	management := []menuEntry{action("添加当前账号…", "add-current"), action("从 auth.json 导入…", "import")}
 	if c.loginCancel == nil {
-		management = append(management, action("网页登录添加账号…", "login"),
+		management = append(management, action("一键同步当前账号与额度", "sync-accounts"), action("网页登录添加账号…", "login"),
 			action("网页登录生成临时 JSON…", "temporary-login"))
 	} else {
 		if c.loginURL != "" {
@@ -493,10 +528,10 @@ func (c *menuController) renderLocked() {
 	}
 	balance := menuEntry{Title: "菜单栏显示点数", Action: "balance", Checked: c.showBalance}
 	if c.monitor.Source == "magpie" {
-		management = []menuEntry{action("添加到喜鹊…", "magpie-add"), action("打开喜鹊", "open-magpie")}
-		if c.loginCancel != nil {
-			management[0] = action("取消喜鹊授权", "cancel-login")
+		if c.loginCancel == nil {
+			management = append(management, action("添加到喜鹊…", "magpie-add"))
 		}
+		management = append(management, action("打开喜鹊", "open-magpie"))
 	}
 	accounts = append(accounts, divider())
 	accounts = append(accounts, management...)
@@ -795,24 +830,70 @@ func handleMenuAction(value string) {
 		saveBalance(c.showBalance)
 		c.renderLocked()
 		c.mu.Unlock()
+	case "sync-accounts":
+		c.change(func() error {
+			rows, err := c.store.profiles(true)
+			if err != nil {
+				return err
+			}
+			for _, p := range rows {
+				if p.Active {
+					c.feedback("当前账号已在列表，正在刷新额度")
+					return nil
+				}
+			}
+			raw, err := readRegular(c.store.canonical)
+			if errors.Is(err, os.ErrNotExist) {
+				c.feedback("未找到本地登录，正在刷新已有账号")
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			auth, err := decodeCredentials(raw)
+			if err != nil {
+				return err
+			}
+			label := auth.Email
+			if label == "" {
+				label = "Codex 账号"
+			}
+			if err := c.add(label, raw); err != nil {
+				return err
+			}
+			c.feedback("已添加当前账号，正在刷新额度")
+			return nil
+		})
 	case "add-current":
 		c.addFromFile(c.store.canonical)
 	case "import":
 		if path := chooseAuthFile(); path != "" {
 			c.addFromFile(path)
 		}
-	case "select":
-		c.change(func() error {
-			if err := c.store.change(name, "select", "", nil); err != nil {
-				return err
+	case "switch-login":
+		c.switchLogin(item)
+	case "note", "clear-note":
+		c.mu.Lock()
+		previous := c.monitor.note(item)
+		c.mu.Unlock()
+		var note string
+		if operation == "note" {
+			note = strings.TrimSpace(ask("「"+item.Label+"」的 Tide 备注", previous))
+			if note == "" {
+				return
 			}
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			for index := range c.profiles {
-				c.profiles[index].Selected = c.profiles[index].Name == name
-			}
-			return nil
-		})
+		} else if !confirm("清除「"+item.Label+"」的备注？", previous) {
+			return
+		}
+		c.mu.Lock()
+		err := c.saveNoteLocked(item, note)
+		if err == nil {
+			c.renderLocked()
+		}
+		c.mu.Unlock()
+		if err != nil {
+			displayMessage("备注未保存", err.Error())
+		}
 	case "rename":
 		if label := ask("账号显示名称", item.Label); label != "" {
 			c.change(func() error { return c.store.change(name, "rename", label, nil) })
