@@ -22,6 +22,7 @@ type serviceReply struct {
 	Changed bool
 }
 type menuServices struct {
+	shared                     quotaSnapshot
 	project, auth, store, base string
 	watch                      bool
 	once                       sync.Once

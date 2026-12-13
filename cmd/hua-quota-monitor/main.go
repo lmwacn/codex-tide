@@ -37,12 +37,10 @@ type menuModel struct {
 	Panel panelModel  `json:"panel"`
 }
 
-type reloadError struct{ error }
-
 type menuController struct {
-	portQueue    *rolloutQueue
-	takeover     connectionState
-	reload       *desktopReload
+	monitor      monitorSettings
+	monitorErr   error
+	resetting    bool
 	preferences  preferences
 	inspecting   bool
 	inspectAgain bool
@@ -52,7 +50,6 @@ type menuController struct {
 	store    accountStore
 	quota    quotaClient
 	services menuServices
-	gateway  gatewayService
 
 	mu           sync.Mutex
 	profiles     []profile
@@ -85,14 +82,9 @@ func expandPath(path string) (string, error) {
 }
 
 func main() {
-	if handleGatewayCredential() {
-		return
-	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if runtime.GOOS == "windows" {
-			displayMessage("Tide 启动失败", err.Error())
-		}
+		displayMessage("Tide 启动失败", err.Error())
 		os.Exit(1)
 	}
 }
@@ -107,7 +99,7 @@ func run() error {
 	base := flag.String("base-url", "https://chatgpt.com", "额度接口地址")
 	interval := flag.Duration("interval", 60*time.Second, "主账号刷新间隔，如 60s")
 	project := flag.String("project-dir", sourceProject(), "趋势面板和项目同步服务所在的项目目录")
-	watch := flag.Bool("sync-local-projects", false, "退出桌面客户端后同步本地项目，切换账号时同步并重新打开")
+	watch := flag.Bool("sync-local-projects", false, "退出桌面客户端后同步本地项目")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("菜单栏不接受位置参数")
@@ -155,14 +147,16 @@ func run() error {
 			return err
 		}
 	}
-	controller.portQueue = &rolloutQueue{home: filepath.Dir(store.canonical), root: store.root}
-	controller.loadGateway()
-	bootstrapErr := controller.bootstrap()
-	if bootstrapErr != nil {
-		displayMessage("无法添加当前账号", bootstrapErr.Error())
+	controller.loadMonitor()
+	if controller.monitorErr != nil {
+		return controller.monitorErr
 	}
-	go controller.portQueue.maintain()
-	go controller.changeConnection("resume")
+	controller.services.shared = controller.sharedQuota
+	if controller.monitor.Source == "local" {
+		if err := store.bootstrap(); err != nil {
+			displayMessage("无法添加当前账号", err.Error())
+		}
+	}
 	go controller.poll(max(60*time.Second, *interval))
 	runNative()
 	return nil
@@ -190,20 +184,36 @@ func (c *menuController) poll(interval time.Duration) {
 func (c *menuController) refresh(all bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.refreshing || c.mutating {
+	if c.refreshing || c.mutating || c.resetting {
 		c.pendingAll = c.pendingAll || all
 		return
 	}
 	c.refreshing = true
 	c.renderLocked()
 	generation := c.generation
-	go c.fetch(all, generation)
+	go c.fetch(all || c.monitor.Reset.Enabled, generation, c.monitor.Source)
 }
 
-func (c *menuController) fetch(all bool, generation uint64) {
-	profiles, err := c.store.profiles(true)
+func (c *menuController) fetch(all bool, generation uint64, source string) {
+	var profiles []profile
+	var err error
 	results := make(map[string]quotaResult)
-	if err == nil {
+	if source == "magpie" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		profiles, results, err = fetchMagpie(ctx)
+		if err == nil {
+			for _, p := range profiles {
+				r := results[p.Name]
+				if r.Usage != nil && !r.Cached {
+					if e := c.quota.cache.record(p.ID, r); e != nil {
+						r.Err = e
+						results[p.Name] = r
+					}
+				}
+			}
+		}
+	} else if profiles, err = c.store.profiles(true); err == nil {
 		c.showRecentProfiles(profiles, generation)
 		target := selectedProfile(profiles)
 		var group sync.WaitGroup
@@ -228,7 +238,12 @@ func (c *menuController) fetch(all bool, generation uint64) {
 	}
 	c.mu.Lock()
 	if generation == c.generation && err == nil {
-		c.profiles = profiles
+		if source == "magpie" {
+			for i := range profiles {
+				profiles[i].Selected = profiles[i].Name == c.monitor.Pin
+			}
+		}
+		c.profiles = append([]profile(nil), profiles...)
 		for name, result := range results {
 			c.results[name] = result
 		}
@@ -238,12 +253,18 @@ func (c *menuController) fetch(all bool, generation uint64) {
 			}
 		}
 	}
-	c.refreshError = err
+	current := generation == c.generation
+	if current {
+		c.refreshError = err
+	}
 	c.refreshing = false
 	again := c.pendingAll
 	c.pendingAll = false
 	c.renderLocked()
 	c.mu.Unlock()
+	if current && err == nil && source == "local" {
+		c.autoReset(profiles, results)
+	}
 	if again {
 		c.refresh(true)
 	}
@@ -276,7 +297,7 @@ func (c *menuController) showRecentProfiles(profiles []profile, generation uint6
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation == c.generation {
-		c.profiles = profiles
+		c.profiles = append([]profile(nil), profiles...)
 		for name, result := range recent {
 			c.results[name] = result
 		}
@@ -417,7 +438,7 @@ func accountSupplement(result quotaResult) []menuEntry {
 	return items
 }
 
-func accountActions(item profile, main string, needsAuth bool) []menuEntry {
+func accountActions(item profile, main string) []menuEntry {
 	var actions []menuEntry
 	if item.Name == main {
 		actions = append(actions, line("顶栏主账号"))
@@ -426,8 +447,6 @@ func accountActions(item profile, main string, needsAuth bool) []menuEntry {
 	}
 	if item.Active {
 		actions = append(actions, line("ChatGPT 当前账号"))
-	} else if !needsAuth {
-		actions = append(actions, action("切换 ChatGPT 登录账号", "activate:"+item.Name))
 	}
 	return append(actions, action("打开账号 JSON 所在位置", "reveal:"+item.Name),
 		action("重新授权…", "reauthorize:"+item.Name), action("重命名账号…", "rename:"+item.Name),
@@ -453,7 +472,7 @@ func (c *menuController) renderLocked() {
 			model.Items = append([]menuEntry{line("顶栏主账号：" + item.Label)}, details...)
 		}
 		details = append(details, divider())
-		details = append(details, accountActions(item, main, errors.Is(result.Err, errLoginExpired))...)
+		details = append(details, monitorActions(item, main, result, c.monitor.Source)...)
 		accounts = append(accounts, menuEntry{Title: title, Children: details})
 	}
 	if c.refreshError != nil {
@@ -473,12 +492,18 @@ func (c *menuController) renderLocked() {
 		management = append(management, action("取消网页授权", "cancel-login"))
 	}
 	balance := menuEntry{Title: "菜单栏显示点数", Action: "balance", Checked: c.showBalance}
+	if c.monitor.Source == "magpie" {
+		management = []menuEntry{action("添加到喜鹊…", "magpie-add"), action("打开喜鹊", "open-magpie")}
+		if c.loginCancel != nil {
+			management[0] = action("取消喜鹊授权", "cancel-login")
+		}
+	}
 	accounts = append(accounts, divider())
 	accounts = append(accounts, management...)
-	model.Items = append(model.Items, divider(), routeMenu(c.gateway.routes), menuEntry{Title: "账号监控", Children: accounts},
+	model.Items = append(model.Items, divider(), menuEntry{Title: "账号监控", Children: accounts},
 		action("刷新所有账号", "refresh"))
 	settings := []menuEntry{
-		c.gatewayMenu(),
+
 		{Title: "额度趋势", Action: "dashboard", Symbol: "chart.xyaxis.line"},
 		{Title: "同步本地项目…", Action: "sync", Symbol: "arrow.triangle.2.circlepath"},
 		divider(), balance, divider(), action("退出 Tide", "quit"),
@@ -493,7 +518,7 @@ func (c *menuController) renderLocked() {
 
 func (c *menuController) change(work func() error) {
 	c.mu.Lock()
-	if c.mutating || c.loginCancel != nil || c.takeover.Busy {
+	if c.mutating || c.loginCancel != nil || c.resetting {
 		c.mu.Unlock()
 		displayMessage("账号操作进行中", "请等待当前操作完成。")
 		return
@@ -508,10 +533,7 @@ func (c *menuController) change(work func() error) {
 		c.mutating = false
 		c.renderLocked()
 		c.mu.Unlock()
-		var reload reloadError
-		if errors.As(err, &reload) {
-			displayMessage("登录文件已更新，需确认桌面账号", err.Error())
-		} else if err != nil {
+		if err != nil {
 			displayMessage("账号操作未完成", err.Error())
 		}
 		c.refresh(true)
@@ -552,26 +574,43 @@ func (c *menuController) add(label string, data []byte) error {
 	for i := 2; containsProfile(profiles, alias); i++ {
 		alias = fmt.Sprintf("%s-%d", initial, i)
 	}
-	return c.addRouted(alias, label, data)
+	return c.store.add(alias, label, data)
 }
 
-func (c *menuController) addRouted(alias, label string, data []byte) error {
-	auth, err := decodeCredentials(data)
-	if err != nil {
-		return err
+func (c *menuController) startMagpieLogin() {
+	c.mu.Lock()
+	if c.loginCancel != nil || c.mutating || c.resetting || c.monitor.Source != "magpie" {
+		c.mu.Unlock()
+		return
 	}
-	if err := c.store.add(alias, label, data); err != nil {
-		return err
-	}
-	if err := c.gatewayAction("gateway-new-account", profile{ID: auth.ID}, ""); err != nil {
-		return fmt.Errorf("账号已添加，自动加入路由失败：%w", err)
-	}
-	return nil
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.loginDone, c.loginCancel = done, cancel
+	c.renderLocked()
+	c.mu.Unlock()
+	go func() {
+		defer cancel()
+		err := syncMagpie(ctx)
+		c.mu.Lock()
+		c.loginCancel, c.loginDone = nil, nil
+		close(done)
+		c.renderLocked()
+		c.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			displayMessage("喜鹊授权未完成", err.Error())
+			return
+		}
+		c.feedback("已授权，正在同步喜鹊账号…")
+		c.refresh(true)
+	}()
 }
 
 func (c *menuController) startLogin(label, target string, temporary bool) {
 	c.mu.Lock()
-	if c.loginCancel != nil || c.mutating {
+	if c.loginCancel != nil || c.mutating || c.resetting {
 		c.mu.Unlock()
 		displayMessage("账号操作进行中", "请等待当前操作完成。")
 		return
@@ -674,11 +713,11 @@ func (c *menuController) inspectSettings() {
 	}
 	c.inspecting = true
 	for {
-		model := c.gateway.settings.Model
+
 		c.mu.Unlock()
-		prefs := inspectPreferences(c.store, model)
+		prefs := inspectPreferences()
 		c.mu.Lock()
-		if c.inspectAgain || c.gateway.settings.Model != model {
+		if c.inspectAgain {
 			c.inspectAgain = false
 			continue
 		}
@@ -699,13 +738,12 @@ func handleMenuAction(value string) {
 		return
 	}
 	operation, name, _ := strings.Cut(value, ":")
-	var argument string
+	if c.monitorAction(operation, name) || c.resetAction(operation, name) {
+		return
+	}
 	if operation == "check-release" {
 		go c.checkForUpdate(name)
 		return
-	}
-	if operation == "reorder" || operation == "gateway-compression" || operation == "gateway-compression-model" {
-		argument, name = name, ""
 	}
 	c.mu.Lock()
 	var item profile
@@ -729,25 +767,10 @@ func handleMenuAction(value string) {
 			}
 			c.inspectSettings()
 		}()
-	case "quit", "gateway-toggle", "takeover-on", "takeover-off", "takeover-retry", "inspect-takeover":
-		go func() {
-			op := operation
-			switch op {
-			case "takeover-on":
-				op = "enable"
-			case "takeover-off":
-				op = "restore"
-			case "inspect-takeover":
-				op = "inspect"
-			}
-			if err := c.changeConnection(op); err != nil && op != "inspect" {
-				displayMessage("Codex 接管", err.Error())
-			}
-		}()
-	case "automatic", "round-robin", "reorder", "weight-up", "weight-down", "weighted", "gateway-compression", "gateway-compression-model", "gateway-mask", "privacy-off", "privacy-astrlink", "privacy-privacy-filter", "gateway-account", "gateway-profile":
-		if err := c.gatewayAction(operation, item, argument); err != nil {
-			displayMessage("本地网关", err.Error())
-		}
+	case "quit":
+		c.mu.Lock()
+		c.quitLocked()
+		c.mu.Unlock()
 	case "dashboard", "sync":
 		go func() {
 			reply, err := c.services.request(operation)
@@ -798,14 +821,9 @@ func handleMenuAction(value string) {
 		if confirm("删除「"+item.Label+"」？", "将移除保存的登录凭据，历史额度会保留。") {
 			c.change(func() error { return c.store.change(name, "delete", "", nil) })
 		}
-	case "activate":
-		if !confirm("切换到「"+item.Label+"」？", c.switchMessage()) {
-			return
-		}
-		fallthrough
-	case "activate-confirmed":
-		if !item.Active {
-			c.change(func() error { return c.activate(name) })
+	case "magpie-add":
+		if confirm("添加到喜鹊？", "在浏览器授权一次即可。喜鹊管理账号，Tide 自动同步额度。") {
+			c.startMagpieLogin()
 		}
 	case "reveal":
 		showFile(item.Path)

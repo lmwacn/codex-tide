@@ -2,13 +2,10 @@
 #include <stdlib.h>
 #include "native.h"
 #include "panel.h"
-#import "route_status.h"
 #include "_cgo_export.h"
 
 static NSStatusItem *statusItem;
-static TideRouteStatus *routeStatus;
 static QuotaPanelController *panel;
-static NSString *const DesktopBundle = @"com.openai.codex";
 static NSString *const BalancePreference = @"huaQuotaShowMenubarBalance";
 
 @interface QuotaMenuTarget : NSObject
@@ -18,10 +15,6 @@ static NSString *const BalancePreference = @"huaQuotaShowMenubarBalance";
 @implementation QuotaMenuTarget
 - (void)select:(NSMenuItem *)sender {
     NSString *action = sender.representedObject;
-    if ([action isEqualToString:@"show-routes"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [panel showRoutes]; });
-        return;
-    }
     if (action) quotaMenuAction((char *)action.UTF8String);
 }
 @end
@@ -74,9 +67,7 @@ void run_menu(const void *icon_data, size_t icon_size, const void *app_icon_data
         statusItem.button.imagePosition = NSImageLeft;
         statusItem.button.title = @"…";
         panel = [[QuotaPanelController alloc] initWithButton:statusItem.button];
-        routeStatus = [[TideRouteStatus alloc] initWithButton:statusItem.button];
         [app run];
-        [routeStatus release];
         [panel release];
     }
 }
@@ -86,7 +77,7 @@ void update_menu(const char *json) {
         NSData *data = [NSData dataWithBytes:json length:strlen(json)];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-            [routeStatus updateTitle:model[@"title"] ?: @"—" routes:model[@"panel"][@"routes"]];
+            statusItem.button.title = model[@"title"] ?: @"—";
             [panel updateModel:model];
         });
     }
@@ -105,11 +96,13 @@ void show_message(const char *title, const char *message) {
     @autoreleasepool {
         NSString *heading = string(title);
         NSString *detail = string(message);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        void (^present)(void) = ^{
             NSAlert *dialog = alert(heading, detail);
             [dialog addButtonWithTitle:@"好"];
             [dialog runModal];
-        });
+        };
+        if (NSThread.isMainThread && !NSApp.running) present();
+        else dispatch_async(dispatch_get_main_queue(), present);
     }
 }
 
@@ -120,18 +113,19 @@ int confirm_action(const char *title, const char *message) {
     return [dialog runModal] == NSAlertFirstButtonReturn;
 }
 
-int confirm_restart_desktop_server(void) {
-    __block int accepted = 0;
-    void (^show)(void) = ^{
-        NSAlert *dialog = alert(@"Codex 还有任务在运行",
-            @"重启后台会中断正在运行的任务，Codex 窗口会保持打开。切换后可回到原对话继续。");
-        [[dialog addButtonWithTitle:@"重启后台并切换"] setKeyEquivalent:@""];
-        [[dialog addButtonWithTitle:@"取消"] setKeyEquivalent:@"\e"];
-        accepted = [dialog runModal] == NSAlertFirstButtonReturn;
-    };
-    if (NSThread.isMainThread) show();
-    else dispatch_sync(dispatch_get_main_queue(), show);
-    return accepted;
+void tide_notify(const char *title, const char *detail) {
+    @autoreleasepool {
+        NSString *heading = string(title), *body = string(detail);
+        dispatch_async(dispatch_get_main_queue(), ^{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            NSUserNotification *note = [[[NSUserNotification alloc] init] autorelease];
+            note.title = heading;
+            note.informativeText = body;
+            [NSUserNotificationCenter.defaultUserNotificationCenter deliverNotification:note];
+#pragma clang diagnostic pop
+        });
+    }
 }
 
 char *read_text(const char *title, const char *initial) {
@@ -205,43 +199,6 @@ void save_balance(int show) {
     @autoreleasepool {
         [preferences() setBool:show forKey:BalancePreference];
     }
-}
-
-char *desktop_apps(void) {
-    @autoreleasepool {
-        NSMutableArray *apps = [NSMutableArray array];
-        for (NSRunningApplication *app in
-             [NSRunningApplication runningApplicationsWithBundleIdentifier:DesktopBundle]) {
-            if (app.bundleURL.path) {
-                [apps addObject:@{@"pid": @(app.processIdentifier), @"bundle": app.bundleURL.path}];
-            }
-        }
-        NSData *data = [NSJSONSerialization dataWithJSONObject:apps options:0 error:NULL];
-        NSString *json = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
-        return json ? strdup(json.UTF8String) : NULL;
-    }
-}
-
-int quit_desktop_wait(int pid) {
-    @autoreleasepool {
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (!app) return 1;
-        if (![app.bundleIdentifier isEqualToString:DesktopBundle] || ![app terminate]) return 0;
-        for (int i = 0; i < 40 && !app.terminated; i++)
-            [NSThread sleepForTimeInterval:0.25];
-        return app.terminated;
-    }
-}
-
-void open_desktop(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:DesktopBundle];
-        if (!url || ![NSWorkspace.sharedWorkspace openURL:url]) {
-            NSAlert *dialog = alert(@"登录文件已更新", @"请手动打开 ChatGPT。");
-            [dialog addButtonWithTitle:@"好"];
-            [dialog runModal];
-        }
-    });
 }
 
 void quit_menu(void) {

@@ -164,7 +164,7 @@ func TestSwitchActionAfterReauthorization(t *testing.T) {
 			for _, entry := range row.Actions {
 				actions[entry.Action]++
 			}
-			if actions["reauthorize:work"] != 1 || (actions["activate:work"] == 1) != (!active && err == nil) {
+			if actions["reauthorize:work"] != 1 || actions["activate:work"] != 0 {
 				t.Fatalf("active=%v err=%v actions=%v", active, err, actions)
 			}
 		}

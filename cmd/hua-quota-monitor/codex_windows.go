@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func configureCodexProcess(cmd *exec.Cmd) {
@@ -20,17 +19,6 @@ func configureCodexProcess(cmd *exec.Cmd) {
 
 func codexPath(binary string) string { return filepath.Dir(binary) + ";" + os.Getenv("PATH") }
 func stopLogin(cmd *exec.Cmd)        { cmd.Process.Kill() }
-
-func sameConfigPath(a, b string) bool {
-	normalize := func(path string) string {
-		path = filepath.Clean(path)
-		if rest, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
-			return `\\` + rest
-		}
-		return strings.TrimPrefix(path, `\\?\`)
-	}
-	return strings.EqualFold(normalize(a), normalize(b))
-}
 
 func nativeCLI(paths ...string) string {
 	for _, path := range paths {
@@ -118,61 +106,53 @@ func findCLI() (string, error) {
 	}
 	return "", errNoWindowsCLI
 }
-func desktopCLI() (string, error) {
-	if binary := bundledCLI(); binary != "" {
-		return binary, nil
+
+var processIDToSessionID = syscall.NewLazyDLL("kernel32.dll").NewProc("ProcessIdToSessionId")
+
+func windowsSessionID(pid uint32) (uint32, error) {
+	var id uint32
+	if ok, _, err := processIDToSessionID.Call(uintptr(pid), uintptr(unsafe.Pointer(&id))); ok == 0 {
+		return 0, err
 	}
-	if binary := installedCLI(); binary != "" {
-		return binary, nil
-	}
-	return "", errNoWindowsCLI
+	return id, nil
 }
 
-const credentialFlag = "--tide-gateway-key"
-
-func gatewayAuth(key string) (string, []any) {
-	exe, _ := os.Executable()
-	return exe, []any{credentialFlag, key}
+func windowsCodexProcess(name string) bool {
+	switch strings.ToLower(name) {
+	case "codex.exe", "chatgpt.exe", "codex-app-server.exe", "codex-x86_64-pc-windows-msvc.exe", "codex-aarch64-pc-windows-msvc.exe":
+		return true
+	}
+	return false
 }
 
-// Codex 通过匿名管道读取凭据。禁止把密钥直接输出到控制台，也不接受其他文件。
-func handleGatewayCredential() bool {
-	if len(os.Args) < 2 || os.Args[1] != credentialFlag {
-		return false
-	}
-	if len(os.Args) != 3 {
-		os.Exit(2)
-	}
-	info, err := os.Stdout.Stat()
-	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
-		os.Exit(1)
-	}
-	token, err := gatewayCredential(os.Args[2])
+func windowsCodexRunning() (bool, error) {
+	pid := uint32(os.Getpid())
+	session, err := windowsSessionID(pid)
 	if err != nil {
-		os.Exit(1)
+		return false, err
 	}
-	if _, err := fmt.Fprintln(os.Stdout, token); err != nil {
-		os.Exit(1)
-	}
-	return true
-}
-
-func gatewayCredential(path string) (string, error) {
-	invalid := errors.New("网关凭据文件无效")
-	if !filepath.IsAbs(path) || filepath.Base(path) != "gateway.key" || strings.HasPrefix(path, `\\`) {
-		return "", invalid
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 66 {
-		return "", invalid
-	}
-	raw, err := readRegular(path)
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	token := strings.TrimSpace(string(raw))
-	if data, err := hex.DecodeString(token); err != nil || len(data) != 32 {
-		return "", invalid
+	defer syscall.CloseHandle(snap)
+	var p syscall.ProcessEntry32
+	p.Size = uint32(unsafe.Sizeof(p))
+	for err = syscall.Process32First(snap, &p); err == nil; err = syscall.Process32Next(snap, &p) {
+		// Tide 本身会临时启动 Codex 网页授权服务，不能把它当作用户会话。
+		if p.ProcessID == pid || p.ParentProcessID == pid || !windowsCodexProcess(syscall.UTF16ToString(p.ExeFile[:])) {
+			continue
+		}
+		owner, e := windowsSessionID(p.ProcessID)
+		if e != nil {
+			return false, e
+		}
+		if owner == session {
+			return true, nil
+		}
 	}
-	return token, nil
+	if !errors.Is(err, syscall.ERROR_NO_MORE_FILES) {
+		return false, err
+	}
+	return false, nil
 }

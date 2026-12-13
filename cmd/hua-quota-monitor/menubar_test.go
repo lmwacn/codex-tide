@@ -58,12 +58,12 @@ func TestExistingAccountStorePreservesCurrentAndCanonical(t *testing.T) {
 	if err := store.change("second", "reauthorize", "", first); err == nil {
 		t.Fatal("错误身份覆盖了已保存账号")
 	}
-	if err := store.change("second", "activate", "", nil); err != nil {
+	if err := store.change("second", "select", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := readRegular(store.canonical)
-	if err != nil || string(data) != string(second) {
-		t.Fatal("没有切换到目标登录凭据")
+	if err != nil || string(data) != string(testAuth("one", "refresh-token")) {
+		t.Fatal("置顶改变了登录凭据")
 	}
 	previous, err := readRegular(profiles[0].Path)
 	if err != nil || string(previous) != string(testAuth("one", "refresh-token")) {
@@ -78,7 +78,7 @@ func TestExistingAccountStorePreservesCurrentAndCanonical(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err = readRegular(store.canonical)
-	if err != nil || string(data) != string(second) {
+	if err != nil || string(data) != string(testAuth("one", "refresh-token")) {
 		t.Fatal("删除监控账号改变了当前登录")
 	}
 }
@@ -177,17 +177,14 @@ func TestBootstrapRespectsDeletedLastAccount(t *testing.T) {
 	if err := os.WriteFile(store.canonical, testAuth("test-id", "test-token"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := menuController{store: store}
-	if err := c.bootstrap(); err != nil {
+
+	if err := store.bootstrap(); err != nil {
 		t.Fatal(err)
-	}
-	if len(c.gateway.settings.Accounts) != 1 || c.gateway.settings.Accounts[0] != "test-id" {
-		t.Fatal("首次导入没有参与路由")
 	}
 	if err := store.change("current", "delete", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.bootstrap(); err != nil {
+	if err := store.bootstrap(); err != nil {
 		t.Fatal(err)
 	}
 	profiles, err := store.profiles(false)

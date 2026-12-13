@@ -32,22 +32,9 @@ func findCLI() (string, error) {
 	return "", errors.New("未找到 Codex CLI")
 }
 
-func desktopCLI() (string, error) {
-	for _, bundle := range []string{"/Applications/ChatGPT.app", "/Applications/Codex.app"} {
-		path := filepath.Join(bundle, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
-		if binary, err := exec.LookPath(path); err == nil {
-			return binary, nil
-		}
-	}
-	return findCLI()
-}
-
 func codexPath(binary string) string {
 	return filepath.Dir(binary) + ":/opt/homebrew/bin:/usr/local/bin:" + os.Getenv("PATH")
 }
 
-func configureCodexProcess(cmd *exec.Cmd)    {}
-func stopLogin(cmd *exec.Cmd)                { cmd.Process.Signal(os.Interrupt) }
-func gatewayAuth(key string) (string, []any) { return "/bin/cat", []any{key} }
-func handleGatewayCredential() bool          { return false }
-func sameConfigPath(a, b string) bool        { return filepath.Clean(a) == filepath.Clean(b) }
+func configureCodexProcess(cmd *exec.Cmd) {}
+func stopLogin(cmd *exec.Cmd)             { cmd.Process.Signal(os.Interrupt) }

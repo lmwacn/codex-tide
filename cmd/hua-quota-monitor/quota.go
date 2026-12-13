@@ -26,6 +26,7 @@ type quotaWindow struct {
 }
 
 type quotaResult struct {
+	LastServedAt time.Time
 	Usage, Reset object
 	Windows      []quotaWindow
 	Observed     time.Time

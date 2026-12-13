@@ -3,11 +3,11 @@
   const bridge = window.chrome?.webview;
   const send = action => window.tideSend ? window.tideSend(action) : bridge.postMessage(action);
   const $ = selector => document.querySelector(selector);
-  const main = $("main"), tabs = $("nav"), search = $("#search"), status = $("#status");
+  const main = $("main"), search = $("#search"), back = $("#back"), gear = $("#settings");
   const primary = $("#primary"), refresh = $("#refresh"), popup = $("#popup"), shade = $("#shade");
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
-  const scroll = [0, 0, 0];
-  let page = 0, expanded, model = {}, panel = {}, dragging, anchor;
+  const scroll = [0, 0];
+  let page = 0, model = {}, panel = {}, dragging, anchor;
   let queued, signature, selecting = false;
 
   function el(tag, cls = "", text = "") {
@@ -45,14 +45,13 @@
     pin:"M13 3l8 8-4 1-4 4v4l-9-9h4l4-4z M9 15l-6 6",
     grip:"M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1",
     right:"M9 5l7 7-7 7",
-    shield:"M12 2l8 3v7q-1 6-8 10-7-4-8-10V5z M8 11l3 3 5-5",
-    chip:"M5 5h14v14H5zM9 9h6v6H9z M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+    back:"M15 5l-7 7 7 7",
+    gear:"M10 2h4l.6 2.4 2 .9L19 4l2 3-1.6 2 .6 2 2 1v3l-2.4.6-.9 2 1 2-3 2-2-1.5-2 .4-.7 2H9l-.6-2.5-2-1-2 .8-2-3 1.5-2-.5-2L1 12V9l2.5-.6 1-2-.7-2 3-2 2 1.5z M15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0",
+    clock:"M21 12a9 9 0 1 0-18 0 9 9 0 1 0 18 0 M12 6v6l4 2",
     display:"M3 4h18v13H3z M12 17v3m-5 0h10",
-    terminal:"M2 4h20v16H2z M6 8l4 4-4 4m6 0h5",
     link:"M9 14l6-6m-6 1 5-5a4 4 0 0 1 6 6l-4 4M8 10l-4 4a4 4 0 0 0 6 6l5-5",
     download:"M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
     bar:"M2 6h20v12H2zM6 12h2m4 0h6",
-    compress:"M3 3l7 7M4 10h6V4M21 21l-7-7m0 6v-6h6",
     document:"M5 2h9l5 5v15H5z M14 2v6h5 M9 12h6m-6 4h6",
     move:"M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"
   };
@@ -82,7 +81,7 @@
     return control;
   }
 
-  // 保留原按钮和菜单，等拖动、选择或确认结束再应用最新状态。
+  // 拖动或选择菜单期间延迟刷新，避免正在操作的控件被替换。
   function drain() {
     if (!queued || anchor || dragging || selecting) return;
     const latest = queued;
@@ -101,12 +100,9 @@
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
     const w = popup.offsetWidth, h = popup.offsetHeight;
-    let left = Math.min(rect.left, innerWidth - w - 8);
+    const left = Math.min(rect.left, innerWidth - w - 8);
     let top = rect.bottom + 5;
-    if (popup.querySelector(".dialog") && rect.left > w + 12) {
-      left = rect.left - w - 6;
-      top = (rect.top + rect.bottom - h) / 2;
-    } else if (top + h > innerHeight - 8) top = rect.top - h - 5;
+    if (top + h > innerHeight - 8) top = rect.top - h - 5;
     popup.style.left = Math.max(8, left) + "px";
     popup.style.top = Math.max(8, Math.min(innerHeight - h - 8, top)) + "px";
   }
@@ -140,22 +136,13 @@
     }
     openPopup(trigger, contents, trigger.title || trigger.textContent);
   }
-  function confirmSwitch(trigger, account) {
-    const box = el("div","dialog"), title = "切换到「" + account.label + "」？";
-    box.append(el("h3","",title), el("p","",panel.switch_message),
-      row(button("取消","",dismiss), button("确认切换","primary",() => {
-        dismiss();
-        if (panel.accounts.some(a => a.name === account.name && !a.active && !a.auth_required))
-          send("activate-confirmed:" + account.name);
-      })));
-    openPopup(trigger, box, title);
-  }
   shade.onpointerdown = e => {if (e.target === shade) {e.preventDefault();dismiss();}};
   addEventListener("resize",position);
   addEventListener("keydown", e => {
     if (e.key === "Escape") {
       if (anchor) dismiss();
       else if (dragging) endDrag(false);
+      else if (page) navigate(0);
       else if (!search.hidden && search.value) {search.value = "";search.oninput();}
       else send("close");
       e.preventDefault();
@@ -246,7 +233,7 @@
     card.dataset.name = a.name;
     const head = row();
     head.classList.add("head");
-    if (!a.selected && !filtered) {
+    if (panel.source!=="magpie" && !a.selected && !filtered) {
       const grip = describe(el("button","icon grip"),"拖动或按上下键调整顺序");
       grip.append(icon("grip"));
       setupGrip(grip,card);
@@ -268,16 +255,18 @@
       pin.append(icon("pin",a.selected));
       head.append(describe(pin,a.selected ? "已置顶" : "置顶并显示此账号的额度"));
     }
-    const more = button("•••","icon more",trigger => {
-      const entries = actions.filter(e => !/^(activate|select):/.test(e.action) && !(a.auth_required && e.action.startsWith("reauthorize:")));
-      if (a.detail?.length) entries.push({separator:true}, ...a.detail);
-      menu(trigger,entries);
-    });
-    head.append(describe(more,a.label+" 的更多操作"));
+    const entries = actions.filter(e => !e.action.startsWith("select:") && !((a.auth_required || a.resume_auth) && e.action.startsWith("reauthorize:")));
+    if (a.detail?.length) {
+      if (entries.length) entries.push({separator:true});
+      entries.push(...a.detail);
+    }
+    if (entries.length) {
+      const more = button("•••","icon more",trigger => menu(trigger,entries));
+      head.append(describe(more,a.label+" 的更多操作"));
+    }
     if ((a.auth_required || a.resume_auth) && has("reauthorize"))
       head.append(button(a.resume_auth ? "继续授权" : "重新授权","login error",
         (a.resume_auth ? "reopen-login:" : "reauthorize:")+a.name,!a.resume_auth && panel.account_busy));
-    else if (has("activate")) head.append(button("切换登录 ›","login",trigger => confirmSwitch(trigger,a),panel.account_busy));
     card.append(head);
     const summary = [a.cached && "缓存", a.auth_required && "需重新授权"].filter(Boolean);
     if (summary.length) card.append(el("div","muted",summary.join(" · ")));
@@ -300,197 +289,14 @@
       hint.title = a.card_tooltip || a.card_hint;
       card.append(hint);
     }
-    if (panel.gateway_running && typeof a.route_enabled === "boolean") {
-      const check = button("参与路由","check row","gateway-account:"+a.name);
-      check.setAttribute("role","checkbox");
-      check.setAttribute("aria-checked",a.route_enabled);
-      const controls = row(describe(check,a.label+" 参与路由"));
-      controls.classList.add("routing");
-      if (a.route_enabled && panel.weighted) {
-        const weight = row(el("span","muted","权重"),
-          describe(button("−","","weight-down:"+a.name,a.weight<=1),"降低权重"),
-          el("b","",a.weight), describe(button("+","","weight-up:"+a.name,a.weight>=10),"提高权重"));
-        weight.classList.add("weight");
-        controls.append(weight);
-      }
-      card.append(controls);
-    }
     return card;
   }
   function accounts() {
+    if (panel.source_error) main.append(el("p","hint error",panel.source_error));
     const q = search.value.trim().toLowerCase();
     const result = (panel.accounts || []).filter(a => !q || [a.label,a.plan].some(s => s?.toLowerCase().includes(q)));
     if (!result.length) main.append(el("p","empty",q ? "没有匹配的账号" : "暂无账号"));
     for (const a of result) main.append(accountCard(a,!!q));
-  }
-
-  function takeoverStatus(c, inactive) {
-    if (c.problem) return ["接管异常","error"];
-    if (c.reload_state) return [c.reload_state,c.retry_reload || c.reload_state.endsWith("失败") ? "error" : "wait"];
-    if (!c.managed) return inactive;
-    if (c.conflict) return ["会话冲突","wait"];
-    return c.failure ? ["转发异常","error"] : c.verified ? ["已接管","good"] : ["已配置","muted"];
-  }
-  function connection() {
-    const c = panel.takeover || {};
-    if (panel.gateway_error) return ["网关异常","error"];
-    return takeoverStatus(c,panel.gateway_running ? ["网关运行中","good"] : ["网关已关闭",""]);
-  }
-  function routeEntry(r) {
-    const item = el("article","request"), usage = r.tokens;
-    const open = expanded === r.id;
-    item.dataset.id = r.id;
-    const title = button("","row",() => {
-      expanded = open ? undefined : r.id;
-      requestHistory(panel.routes);
-      main.querySelector('[data-id="'+r.id+'"] button')?.focus({preventScroll:true});
-    });
-    title.setAttribute("aria-expanded",open);
-    const good = r.code >= 200 && r.code < 300 && !r.status.startsWith("已中断");
-    const dot = el("i","dot " + (r.status==="处理中" ? "wait" : good ? "good" : "error"));
-    title.append(dot,text((r.model || "请求")+" · "+r.time),icon("right"));
-    const path = r.accounts?.length ? r.accounts.join(" → ") : "尚未转发";
-    const info = row(text(path),text(r.status,"muted"));
-    info.classList.add("split");
-    item.append(title,info);
-    if (usage) {
-      const speed = text(usage.speed+" Token/s","speed");
-      speed.title = "根据非推理输出量及首末输出片段间隔估算";
-      const tokens = row(text("输入 "+usage.input+" · 输出 "+usage.output),speed);
-      tokens.classList.add("split","muted");
-      item.append(tokens);
-    }
-    if (open) {
-      const details = ["#"+r.id+"  "+(r.strategy || "尚未分配"),path,"隐私脱敏 · "+(r.privacy || "尚未检测")];
-      if (r.request_size) details.push("请求大小 · "+r.request_size);
-      if (r.failure) details.push("失败原因 · "+r.failure);
-      if (usage) details.push("合计 "+(usage.input+usage.output)+" Token · 推理 "+usage.reasoning);
-      item.append(el("div","details muted",details.join("\n")));
-    }
-    return item;
-  }
-  function editCompressionModel(trigger) {
-    const box = el("div","dialog"), input = el("input");
-    input.value = panel.compression_model || "";
-    input.placeholder = "跟随当前模型";
-    input.setAttribute("aria-label","压缩模型 ID");
-    input.spellcheck = false;
-    input.autocomplete = "off";
-    input.style.cssText = "width:100%;padding:6px 8px;background:var(--pale);margin-bottom:10px";
-    const save = () => {
-      const name = input.value.trim();
-      dismiss();
-      send("gateway-compression-model:"+(name || "follow"));
-    };
-    input.onkeydown = e => {if (e.key==="Enter" && !e.isComposing) save();};
-    box.append(el("h3","","压缩模型"),el("p","","输入模型 ID，仅用于自动生成摘要。留空则跟随当前模型。"),
-      input,row(button("取消","",dismiss),button("保存","primary",save)));
-    openPopup(trigger,box,"压缩模型");
-    input.select();
-  }
-
-  function compressionSettings(busy) {
-    const mode = panel.compression_mode || "smart";
-    function option(title, symbol, value) {
-      const on = mode===value;
-      const control = toggle(title,on,()=>send("gateway-compression:"+(on?"smart":value)),busy || (!on && mode!=="smart"));
-      control.dataset.action = "compression-"+value;
-      control.setAttribute("aria-describedby","compression-hint");
-      return setting(title,symbol,control);
-    }
-    const rows = [option("原生压缩","compress","native"),option("仅本地摘录","document","local")];
-    if (mode==="smart") {
-      const edit = setting("压缩模型","chip",editCompressionModel,panel.compression_model || "跟随当前模型");
-      edit.disabled = !!busy;
-      edit.dataset.action = "compression-model";
-      rows.push(edit);
-    }
-    group("高级 · 上下文压缩",...rows);
-    const shared = "续接时摘录可能发给参与账号。";
-    const hint = el("p","muted model-state",mode==="native" ?
-      "由 Codex 原生压缩，加密摘要可能只能由原账号续接。" :
-      (mode==="local" ? "在本机摘录，不调用模型压缩。" : "自动摘要消耗额度，必要时重试一次，失败后尝试本地摘录。")+shared);
-    hint.id = "compression-hint";
-    main.append(hint);
-  }
-
-  function requestHistory(rows) {
-    const previous = main.scrollTop;
-    const focused = document.activeElement?.closest(".request")?.dataset.id;
-    const visible = previous>0 && [...main.children].find(item=>item.getBoundingClientRect().bottom>main.getBoundingClientRect().top);
-    const top = visible && visible.getBoundingClientRect().top;
-    main.replaceChildren(...rows.map(routeEntry));
-    if (!rows.length) main.append(el("p","empty","暂无网关请求"));
-    const anchorRow = visible && main.querySelector('[data-id="'+visible.dataset.id+'"]');
-    if (anchorRow) main.scrollTop+=anchorRow.getBoundingClientRect().top-top;
-    else main.scrollTop=previous;
-    if (focused) main.querySelector('[data-id="'+focused+'"] button')?.focus({preventScroll:true});
-  }
-  function liveRoute(rows) {
-    const active = rows.filter(entry=>entry.status==="处理中");
-    const title = active.length ? "实时转发 · "+active.length+" 个处理中" : "实时转发";
-    const head = row(el("h3","",title),button("全部 ›","link","show-routes"));
-    head.classList.add("split","requests");
-    main.append(head);
-    const r = active.find(item=>item.accounts?.length) || active[0] || rows[0];
-    if (!r) {
-      main.append(el("p","empty","暂无网关请求"));
-      return;
-    }
-    const pending = r.status==="处理中";
-    const good = r.code>=200 && r.code<300 && !r.status.startsWith("已中断");
-    const account = r.accounts?.at(-1)?.replace(/ \(\d{3}\)$/,"") || (pending?"正在分配":"尚未转发");
-    const flow = row(text(r.model || "请求"),el("i","flow-wire"),text(account));
-    flow.classList.add("flow",pending?"live":good?"good":"error");
-    const info = row(text(r.strategy || r.time),text(r.status));
-    info.classList.add("split","muted");
-    const card = el("section","card live-route");
-    card.append(flow,info);
-    main.append(card);
-  }
-  function routes() {
-    const rows = panel.routes || [];
-    const running = panel.gateway_running, c = panel.takeover || {};
-    const gateway = el("section","card");
-    const top = row(el("h2","","本地网关"),toggle("本地网关",running,"gateway-toggle",c.busy));
-    top.classList.add("split");
-    const address = row(el("code","truncate",panel.address),button("复制","link","copy-address"));
-    address.classList.add("address","split");
-    const strategy = el("div","segments strategy");
-    const active = panel.weighted ? 1 : panel.round_robin ? 2 : 0;
-    strategy.style.setProperty("--index",active);
-    ["自动分配","按权重","轮询"].forEach((label,i) => {
-      const control = button(label,"",["automatic","weighted","round-robin"][i]);
-      control.setAttribute("aria-pressed",i===active);
-      strategy.append(control);
-    });
-    const summary = !running ? "开启网关后可在「账号」页选择参与账号" : !panel.participating ?
-      "请到「账号」页勾选参与路由的账号" : "参与账号 "+panel.participating+"　可用账号 "+panel.available+(panel.active ? "　当前登录 "+panel.active : "");
-    gateway.append(top,address,strategy,el("p","description muted"+(panel.gateway_error?" error":""),panel.gateway_error||summary));
-    const take = el("section","card");
-    const [state,cls] = c.busy && !c.problem && !c.reload_state ? ["处理中…",""] : takeoverStatus(c,["未接管","muted"]);
-    const hint = !running ? "先开启本地网关" : !panel.available ? "暂无可用账号，请检查参与账号和额度" :
-      c.managed ? (c.verified ? "已收到新会话请求，旧会话可能仍走原线路" : "在 Codex 发送新消息，确认请求经过 Tide") :
-      "桌面端与 CLI 共用默认配置，保留当前登录";
-    take.append(row(el("h2","","接管 Codex"),el("span","take "+cls,state),
-      toggle("接管 Codex",c.managed,c.managed?"takeover-off":"takeover-on",c.busy || (!c.managed && (!running || !panel.available)))),
-      el("p","description muted",c.problem || c.reload_hint || c.failure || hint));
-    if (c.retry_reload && !c.problem) take.append(describe(button("重试","link","takeover-retry",c.busy),"重试连接 Codex 后台"));
-    main.append(gateway,take);
-    const stats = panel.stats || {}, t = stats.tokens || {};
-    const numbers = el("div","stats");
-    const values = [stats.count??0,stats.success,stats.average,t.samples?t.input:null,t.samples?t.output:null,t.speed];
-    ["今日请求","HTTP 成功率","平均耗时","输入 Token","输出 Token","平均 Token/s"].forEach((title,i) => {
-      const cell = el("div","muted");
-      const value = String(values[i] ?? "—");
-      cell.append(el("b","truncate"+(value.length>9?" long":""),value),title);
-      if (i===5) cell.title = "非推理输出 Token 数除以首末输出间隔，仅统计可测速请求。";
-      else if (i>=3 && t.samples) cell.title = "今日 "+t.samples+" 次请求返回用量，共 "+(t.input+t.output)+" Token（含推理）";
-      numbers.append(cell);
-    });
-    main.append(numbers);
-    if (stats.warning) main.append(el("p","error muted",stats.warning));
-    liveRoute(rows);
   }
 
   function setting(name, symbol, control, state) {
@@ -517,23 +323,17 @@
     return node;
   }
   function settings() {
-    const prefs = panel.preferences || {}, state = panel.takeover || {};
-    const top = panel.settings || [], entries = top.flatMap(item => item.children || [item]);
+    const prefs = panel.preferences || {};
+    const entries = (panel.settings || []).flatMap(item => item.children || [item]);
     const action = op => entries.find(item => item.action===op);
-    const models = entries.filter(item => item.action?.startsWith("privacy-") && item.action!=="privacy-off");
-    const choice = models.find(m=>m.checked)?.action || "privacy-off";
-    const picker = select("本地识别模型",[["privacy-off","不使用模型"],...models.map(m=>[m.action,m.title])],choice);
-    picker.disabled = !!panel.installing;
-    const privacy = [];
-    if (action("gateway-mask")) privacy.push(setting("自动识别密钥和邮箱","shield",toggle("自动识别密钥和邮箱",action("gateway-mask").checked,"gateway-mask")));
-    if (models.length) privacy.push(setting("本地识别模型","chip",picker));
-    if (privacy.length) group("隐私保护",...privacy);
-    if (choice!=="privacy-off") main.append(el("p","muted model-state","模型状态 · "+(panel.installing?"正在准备…":prefs.model||"检测中…")));
-    const clients = [setting("接管 Codex","display",()=>navigate(1),
-      takeoverStatus(state,[prefs.desktop==="配置冲突"?"配置冲突":"前往路由"])[0])];
-    if (action("gateway-profile")) clients.push(setting("安装独立 CLI 配置","terminal","gateway-profile",prefs.cli||"检测中…"));
-    group("客户端接入",...clients);
-    compressionSettings(state.busy);
+    const magpie = panel.source==="magpie";
+    const source = select("账号来源",[["source:local","Tide 本地"],["source:magpie","喜鹊同步"]],magpie?"source:magpie":"source:local");
+    source.options[1].disabled = !panel.magpie_available;
+    group("账号",setting("账号来源","display",source));
+    if (panel.source_error) main.append(el("p","hint error",panel.source_error));
+    else if (!panel.magpie_available) main.append(el("p","hint muted","未检测到喜鹊。"));
+    else if (magpie) main.append(el("p","hint muted","与喜鹊共用账号，授权一次即可。用卡由喜鹊管理。刷新可能同时查询喜鹊的其他服务额度。"));
+    if (!magpie && panel.reset) resetSettings(panel.reset);
     const general = [];
     if (action("sync")) general.push(setting(action("sync").title,"refresh","sync"));
     if (action("balance")) general.push(setting("悬浮条显示点数","bar",toggle("悬浮条显示点数",action("balance").checked,"balance")));
@@ -554,17 +354,35 @@
     group("关于 Tide",setting("检查更新","download","check-release:1.0","v1.0"),setting("GitHub","link","github"));
   }
 
+  function resetSettings(r) {
+    const enabled = toggle("自动使用重置卡",r.enabled,"reset-enable",!!r.blocked && !r.enabled);
+    const rows = [setting("自动使用重置卡","refresh",enabled)];
+    if (!r.blocked) {
+      const mode = select("使用条件",[["reset-mode:expiry","即将到期"],["reset-mode:quota","额度不足"],["reset-mode:smart","智能"]],"reset-mode:"+r.mode);
+      rows.push(setting("使用条件","bar",mode));
+      if (r.mode!=="quota") rows.push(setting("到期前","clock","reset-minutes",r.minutes+" 分钟"));
+      if (r.mode!=="expiry") rows.push(setting("剩余额度不高于","chart","reset-threshold",r.threshold+"%"));
+      rows.push(setting("最后 30 分钟强制使用","clock",toggle("最后 30 分钟强制使用",r.force,"reset-force")),
+        setting("使用前通知","document",toggle("使用前通知",r.notify_before,"reset-before")),
+        setting("使用后通知","document",toggle("使用后通知",r.notify_after,"reset-after")));
+    }
+    rows.push(setting("使用记录","document","reset-history"));
+    group("重置卡",...rows);
+    if (r.blocked) main.append(el("p","hint error",r.blocked));
+    else if (r.mode==="smart") main.append(el("p","hint muted","额度达到阈值时使用，或在临近到期且剩余额度低于 50% 时使用。"));
+  }
   function navigate(next) {
     if (dragging || page===next) return;
     scroll[page] = main.scrollTop;
     page=next;
-    tabs.style.setProperty("--index",page);
-    [...tabs.children].forEach((tab,i)=> i===page ? tab.setAttribute("aria-current","page") : tab.removeAttribute("aria-current"));
-    main.setAttribute("aria-label",tabs.children[page].textContent);
+    back.hidden=!page;
+    gear.hidden=!!page;
+    $("h1").textContent=page?"设置":"Tide";
+    main.setAttribute("aria-label",page?"设置":"账号");
     render(scroll[page]);
+    (page?back:gear).focus({preventScroll:true});
     if (!motion.matches) main.animate([{opacity:.35},{opacity:1}],{duration:160,easing:"ease-out"});
-    if (page===2) send("inspect-settings");
-    if (page===1) send("inspect-takeover");
+    if (page) send("inspect-settings");
   }
   function render(offset=main.scrollTop) {
     if (!model.panel) return;
@@ -573,61 +391,53 @@
     search.hidden = page!==0 || count<5;
     if (count<5) search.value="";
     main.replaceChildren();
-    [accounts,routes,settings][page]();
+    if (page) settings(); else accounts();
     main.scrollTop=offset;
     if (focus) Array.from(main.querySelectorAll("[data-action]")).find(el=>el.dataset.action===focus)?.focus({preventScroll:true});
+    const magpie = panel.source==="magpie";
+    $("#source").hidden = !!page || !magpie;
     primary.replaceChildren(icon(page?"chart":"plus"),page?"额度趋势":"添加账号");
     primary.onclick=()=>page ? send("dashboard") : menu(primary,panel.additions || []);
     const updated = panel.updating?"正在刷新…":panel.updated?"更新于 "+panel.updated:"";
     $("#stamp").textContent = page ? "" : [updated,panel.has_error?"部分查询失败":""].filter(Boolean).join(" · ");
   }
   function update(next) {
+    if (panel.source!==next.panel.source) {
+      queued=null;
+      if (anchor) dismiss();
+      if (dragging) endDrag(false);
+      selecting=false;
+    }
     if (anchor || dragging || selecting) {queued=next;return;}
     const prior = panel;
     model=next;
     panel=next.panel;
-    const [title,cls] = connection();
-    status.textContent=title;
-    status.className="row "+cls;
+    if (prior.source!==panel.source) {
+      search.value="";
+      scroll[0]=0;
+      if (!page) main.scrollTop=0;
+    }
     refresh.disabled=!!panel.updating;
     const notice = $("#notice");
     notice.hidden=!panel.notice;
     notice.textContent=notice.title=panel.notice || "";
     for (const node of [primary,$("#quit"),$("#stamp")]) node.hidden=!notice.hidden;
-    // 其他页的请求进度不重建当前页，保持焦点、滚动和选择。
-    const relevant = page===0 ? [panel.accounts,panel.account_busy,panel.gateway_running,panel.weighted,panel.updated,panel.has_error,panel.updating] :
-      page===2 ? [panel.settings,panel.preferences,panel.installing,panel.takeover,panel.compression_mode,panel.compression_model,model.widget] : panel;
-    const nextSignature = JSON.stringify(relevant);
-    if (signature!==nextSignature || !prior.accounts) render();
+    const nextSignature = JSON.stringify([panel,model.widget]);
+    if (signature!==nextSignature) render();
     signature=nextSignature;
-  }
-  if (window.tideHistory) {
-    $("header").hidden = $("footer").hidden = true;
-    document.title = "Tide · 全部请求";
-    main.className = "history";
-    main.setAttribute("aria-label","全部请求");
-    window.tideReceive = data => {
-      const rows = data.routes || [];
-      const key = JSON.stringify(rows);
-      if (key===signature) return;
-      signature=key;
-      panel.routes=rows;
-      requestHistory(rows);
-    };
-    send("ready");
-    return;
   }
   window.tideReceive = data => {
     if (data?.panel) update(data);
   };
   if (!window.tideSend) bridge?.addEventListener("message",e=>window.tideReceive(e.data));
-  [...tabs.children].forEach((tab,i)=>tab.onclick=()=>navigate(i));
-  status.onclick=()=>navigate(1);
+  gear.append(icon("gear"));
+  gear.onclick=()=>navigate(1);
+  back.append(icon("back"));
+  back.onclick=()=>navigate(0);
   refresh.append(icon("refresh"));
   refresh.onclick=()=>{
     send("refresh");
-    send("inspect-takeover");
-    if (page===2) send("inspect-settings");
+    if (page) send("inspect-settings");
   };
   $("#quit").prepend(icon("power"));
   $("#quit").onclick=()=>send("quit");

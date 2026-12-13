@@ -26,6 +26,7 @@ type dashboardHost struct {
 }
 
 type dashboardHandler struct {
+	shared              quotaSnapshot
 	host, prefix, nonce string
 	store               accountStore
 	quota               quotaClient
@@ -47,7 +48,8 @@ func (s *menuServices) dashboard() (string, error) {
 		return "", err
 	}
 	h := &dashboardHandler{
-		host: listener.Addr().String(), prefix: "/" + hex.EncodeToString(key[:16]) + "/", nonce: hex.EncodeToString(key[16:]),
+		shared: s.shared,
+		host:   listener.Addr().String(), prefix: "/" + hex.EncodeToString(key[:16]) + "/", nonce: hex.EncodeToString(key[16:]),
 		store: accountStore{root: s.store, canonical: s.auth},
 		quota: quotaClient{base: strings.TrimRight(s.base, "/"), cache: quotaDatabase(filepath.Join(s.store, "usage-history.sqlite3")), http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}},
 	}
@@ -94,7 +96,16 @@ func (h *dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	send := func(code int, data object) { w.WriteHeader(code); json.NewEncoder(w).Encode(data) }
-	profiles, err := h.store.profiles(false)
+	var profiles []profile
+	var shared bool
+	var snapshot map[string]quotaResult
+	var err error
+	if h.shared != nil {
+		profiles, snapshot, shared = h.shared()
+	}
+	if !shared {
+		profiles, err = h.store.profiles(false)
+	}
 	if err != nil {
 		send(500, object{"error": "无法读取账号列表"})
 		return
@@ -122,7 +133,13 @@ func (h *dashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		initial := r.URL.Query().Get("cached") == "1"
 		var result quotaResult
-		if initial {
+		if shared {
+			result = snapshot[name]
+			if result.Usage == nil {
+				send(502, object{"error": "暂无喜鹊额度，请刷新 Tide"})
+				return
+			}
+		} else if initial {
 			result.Usage, result.Observed, err = h.quota.cache.recent(key, time.Now())
 			if err != nil {
 				send(500, object{"error": "读取额度快照失败"})

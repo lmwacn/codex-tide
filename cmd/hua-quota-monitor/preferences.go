@@ -3,16 +3,12 @@
 package main
 
 import (
-	"bytes"
-
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,42 +16,15 @@ import (
 )
 
 type preferences struct {
-	Desktop string `json:"desktop"`
-	CLI     string `json:"cli"`
-	Model   string `json:"model"`
 	Startup string `json:"startup"`
 }
 
-func inspectPreferences(store accountStore, model string) preferences {
-	home := os.Getenv("CODEX_HOME")
-	if home == "" {
-		home = filepath.Dir(store.canonical)
+func inspectPreferences() preferences {
+	state, err := startupState()
+	if err != nil {
+		state = "无法检测"
 	}
-	key := filepath.Join(store.root, "gateway.key")
-	state := preferences{Desktop: "无法检测", CLI: "无法检测", Model: modelFiles(store.root, model)}
-	state.Startup, _ = startupState()
-	raw, err := readRegular(filepath.Join(home, "tide.config.toml"))
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		state.CLI = "未配置"
-	case err == nil && bytes.Equal(raw, gatewayProfile(key)):
-		state.CLI = "已配置"
-	case err == nil:
-		state.CLI = "配置不同"
-	}
-	if _, err := os.Stat(filepath.Join(home, "config.toml")); errors.Is(err, os.ErrNotExist) {
-		state.Desktop = "未注册"
-	} else if binary, err := desktopCLI(); err == nil {
-		switch gatewayProvider(binary, home, key, false) {
-		case nil:
-			state.Desktop = "已注册"
-		case errProviderMissing:
-			state.Desktop = "未注册"
-		case errProviderConflict:
-			state.Desktop = "配置冲突"
-		}
-	}
-	return state
+	return preferences{Startup: state}
 }
 
 func releaseVersion(value string) ([3]int, error) {

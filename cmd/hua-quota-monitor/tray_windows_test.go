@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -46,5 +47,17 @@ func TestWindowsTrayRefreshClearsActions(t *testing.T) {
 	}
 	if len(widget.model.Items) != 1 || widget.model.Items[0].Action != "" || widget.model.Items[0].Checked {
 		t.Fatalf("上一帧的操作未清除：%+v", widget.model.Items)
+	}
+}
+
+func TestTrayNotificationText(t *testing.T) {
+	var buf [5]uint16
+	copyTrayMessage(buf[:], "abc🌊")
+	if got := syscall.UTF16ToString(buf[:]); got != "abc" {
+		t.Fatalf("截断错误 %q", got)
+	}
+	copyTrayMessage(buf[:], "甲\x00乙")
+	if got := syscall.UTF16ToString(buf[:]); got != "甲�乙" {
+		t.Fatalf("通知文本错误 %q", got)
 	}
 }

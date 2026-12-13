@@ -10,8 +10,6 @@ package main
 import "C"
 
 import (
-	"encoding/json"
-	"errors"
 	"github.com/lmwacn/codex-tide/assets"
 	"os/exec"
 	"strings"
@@ -84,59 +82,10 @@ func ask(title, initial string) string {
 	return strings.TrimSpace(answer)
 }
 
-func runningDesktops() ([]desktopApp, error) {
-	var apps []desktopApp
-	if err := json.Unmarshal([]byte(takeCString(C.desktop_apps())), &apps); err != nil {
-		return nil, errors.New("无法确认 ChatGPT 是否正在运行")
-	}
-	return apps, nil
-}
-func (c *menuController) activate(name string) error {
-	apps, err := runningDesktops()
-	if err != nil {
-		return err
-	}
-	if c.services.watch {
-		if len(apps) > 1 {
-			return errors.New("请关闭多余的桌面实例后重试")
-		}
-		if _, err := c.services.request("ready"); err != nil {
-			return err
-		}
-		if len(apps) == 1 {
-			if C.quit_desktop_wait(C.int(apps[0].PID)) == 0 {
-				return errors.New("桌面客户端尚未退出，已取消切换")
-			}
-			defer C.open_desktop()
-		}
-		if _, err := c.services.request("sync"); err != nil {
-			return err
-		}
-		if len(apps) == 1 {
-			return c.store.change(name, "activate", "", nil)
-		}
-	}
-	switch len(apps) {
-	case 0:
-		if err := c.store.change(name, "activate", "", nil); err != nil {
-			return err
-		}
-		C.open_desktop()
-		return nil
-	case 1:
-		return activateInDesktop(c.store, name, apps[0], func() bool {
-			return C.confirm_restart_desktop_server() != 0
-		})
-	default:
-		return errors.New("检测到多个 ChatGPT 桌面进程，请关闭多余实例后重试")
-	}
-}
-
-func (c *menuController) switchMessage() string {
-	if c.services.watch {
-		return "退出客户端，同步项目后重启。"
-	}
-	return "Codex 重连，保留当前窗口。"
+func notifyReset(title, detail string) {
+	withCString(title, func(t *C.char) {
+		withCString(detail, func(d *C.char) { C.tide_notify(t, d) })
+	})
 }
 
 func acquireInstance() (bool, error) { return true, nil }

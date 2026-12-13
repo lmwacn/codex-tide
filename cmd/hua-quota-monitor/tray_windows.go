@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/lmwacn/codex-tide/assets"
@@ -40,7 +39,6 @@ const (
 	trayOpen     = trayCallback + 2
 	trayQuit     = trayCallback + 3
 	trayWidget   = trayCallback + 4
-	trayRoutes   = trayCallback + 5
 )
 
 type trayPoint struct{ X, Y int32 }
@@ -80,9 +78,6 @@ type widgetPreferences struct {
 type trayModel struct {
 	Title string      `json:"title"`
 	Items []menuEntry `json:"items"`
-	Panel struct {
-		Routes []routeEntry `json:"routes"`
-	} `json:"panel"`
 }
 
 // 窗口、菜单和 GDI 对象仅由消息循环线程持有。
@@ -91,10 +86,6 @@ type widgetWindow struct {
 	taskbarCreated                uint32
 	dpi, width, height            int32
 	model                         trayModel
-	routeLabel, routeTip          string
-	flowStep                      int
-	finishedAt                    time.Time
-	activeRoute                   uint64
 	prefs                         widgetPreferences
 	pressed, dragging, registered bool
 	origin, offset                trayPoint
@@ -188,86 +179,37 @@ func trayLoadIcon(png []byte, size uintptr) uintptr {
 	return h
 }
 
-func (t *widgetWindow) caption() string {
-	if t.routeLabel == "" {
-		return t.model.Title
-	}
-	return t.model.Title + "  " + t.routeLabel
-}
-
-func (t *widgetWindow) routeFeedback() {
-	rows := t.model.Panel.Routes
-	var active, finished *routeEntry
-	count := 0
-	for i := range rows {
-		if len(rows[i].Accounts) == 0 {
-			continue
-		}
-		if rows[i].Status == "处理中" {
-			if active == nil {
-				active = &rows[i]
-			}
-			count++
-		} else if t.activeRoute != 0 && t.activeRoute == rows[i].ID {
-			finished = &rows[i]
-		}
-	}
-	if active == nil && t.activeRoute == 0 {
+func notifyReset(title, detail string) {
+	hwnd := trayHandle.Load()
+	if hwnd == 0 {
+		fmt.Fprintln(os.Stderr, "Tide 托盘未就绪，无法发送重置卡通知")
 		return
 	}
-	current := active
-	prefix, suffix := "→ ", ""
-	if current != nil {
-		t.activeRoute = current.ID
-		t.finishedAt = time.Time{}
-		if count > 1 {
-			suffix = fmt.Sprintf(" +%d", count-1)
+	go func() {
+		n := trayIconData{Window: hwnd, ID: 1, Flags: 0x10, InfoFlags: 1}
+		n.Size = uint32(unsafe.Sizeof(n))
+		copyTrayMessage(n.InfoTitle[:], title)
+		copyTrayMessage(n.Info[:], detail)
+		if ok, _, err := trayNotify.Call(1, uintptr(unsafe.Pointer(&n))); ok == 0 {
+			fmt.Fprintln(os.Stderr, "重置卡通知发送失败", err)
 		}
-	} else {
-		t.activeRoute = 0
-		current = finished
-		if current == nil {
-			t.routeLabel, t.routeTip = "", ""
-			return
-		}
-		t.finishedAt = time.Now()
-		prefix = "✓ "
-		if current.Code < 200 || current.Code >= 300 || strings.HasPrefix(current.Status, "已中断") {
-			prefix = "! "
-		}
-	}
-	name := current.Accounts[len(current.Accounts)-1]
-	if current == finished {
-		name = strings.TrimSuffix(name, fmt.Sprintf(" (%d)", current.Code))
-	}
-	t.routeTip = name + " · " + current.Strategy + " · " + current.Status
-	if runes := []rune(name); len(runes) > 8 {
-		name = string(runes[:7]) + "…"
-	}
-	t.routeLabel = prefix + name + suffix
+	}()
 }
 
-func (t *widgetWindow) refreshRouteTimer() {
-	trayUser.NewProc("KillTimer").Call(t.hwnd, 2)
-	if t.routeLabel == "" {
-		return
+func copyTrayMessage(dst []uint16, value string) {
+	units, _ := syscall.UTF16FromString(strings.ReplaceAll(value, "\x00", "�"))
+	n := copy(dst[:len(dst)-1], units)
+	if n > 0 && dst[n-1] >= 0xd800 && dst[n-1] <= 0xdbff {
+		n--
 	}
-	var enabled int32
-	trayUser.NewProc("SystemParametersInfoW").Call(0x1042, 0, uintptr(unsafe.Pointer(&enabled)), 0)
-	if !t.finishedAt.IsZero() || (!t.prefs.Hidden && enabled != 0) {
-		trayUser.NewProc("SetTimer").Call(t.hwnd, 2, 100, 0)
-	}
+	dst[n] = 0
 }
 
 func (t *widgetWindow) notify(op uintptr) bool {
 	n := trayIconData{Window: t.hwnd, ID: 1, Flags: 7, Message: trayCallback, Icon: t.icon}
 	n.Size = uint32(unsafe.Sizeof(n))
 	title := "Tide · " + t.model.Title
-	if t.routeTip != "" {
-		title += " · " + t.routeTip
-	}
-	tip, _ := syscall.UTF16FromString(title)
-	copy(n.Tip[:127], tip)
+	copyTrayMessage(n.Tip[:], title)
 	ok, _, _ := trayNotify.Call(op, uintptr(unsafe.Pointer(&n)))
 	return ok != 0
 }
@@ -297,17 +239,14 @@ func (t *widgetWindow) refresh() {
 	if encoded == nil {
 		return
 	}
-	previous, prevTip := t.caption(), t.routeTip
+	previous := t.model.Title
 	var next trayModel
 	if err := json.Unmarshal([]byte(*encoded), &next); err != nil {
 		go displayMessage("Tide 无法读取菜单数据", err.Error())
 		return
 	}
 	t.model = next
-	t.routeFeedback()
-	renderRouteLog()
-	if previous != t.caption() || prevTip != t.routeTip {
-		t.refreshRouteTimer()
+	if previous != t.model.Title {
 		t.layout()
 		if t.registered && !t.notify(1) {
 			t.register()
@@ -428,8 +367,6 @@ func trayWindowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 	case trayUpdate:
 		t.refresh()
-	case trayRoutes:
-		showRouteLog()
 	case trayOpen:
 		t.open()
 	case trayWidget:
@@ -441,19 +378,6 @@ func trayWindowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case 0x113:
 		if wp == 1 {
 			t.register()
-		} else if wp == 2 {
-			if t.finishedAt.IsZero() {
-				t.flowStep = (t.flowStep + 1) % 12
-				trayUser.NewProc("InvalidateRect").Call(t.hwnd, 0, 0)
-			} else if time.Since(t.finishedAt) >= 1500*time.Millisecond {
-				trayUser.NewProc("KillTimer").Call(t.hwnd, 2)
-				t.routeLabel, t.routeTip = "", ""
-				t.finishedAt = time.Time{}
-				t.layout()
-				if t.registered && !t.notify(1) {
-					t.register()
-				}
-			}
 		}
 	case 0x10:
 		go handleMenuAction("quit")
@@ -537,17 +461,12 @@ func (t *widgetWindow) layout() {
 	dc, _, _ := trayUser.NewProc("GetDC").Call(t.hwnd)
 	old, _, _ := trayGDI.NewProc("SelectObject").Call(dc, font)
 	var text trayRect
-	trayUser.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(trayText(t.caption()))), ^uintptr(0), uintptr(unsafe.Pointer(&text)), 0xC20)
+	trayUser.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(trayText(t.model.Title))), ^uintptr(0), uintptr(unsafe.Pointer(&text)), 0xC20)
 	trayGDI.NewProc("SelectObject").Call(dc, old)
 	trayUser.NewProc("ReleaseDC").Call(t.hwnd, dc)
 	t.width = max(t.scale(76), text.Right+t.scale(45))
 	t.height = t.scale(32)
-	// 短暂扩展时靠右边界向左让位，不改用户保存的位置。
-	x, y := t.prefs.X, t.prefs.Y
-	t.move(x, y)
-	if t.routeLabel != "" {
-		t.prefs.X, t.prefs.Y = x, y
-	}
+	t.move(t.prefs.X, t.prefs.Y)
 	radius := uintptr(t.scale(14))
 	region, _, _ := trayGDI.NewProc("CreateRoundRectRgn").Call(0, 0, uintptr(t.width+1), uintptr(t.height+1), radius, radius)
 	if region != 0 {
@@ -587,15 +506,8 @@ func (t *widgetWindow) paint() {
 	trayGDI.NewProc("SetBkMode").Call(dc, 1)
 	trayGDI.NewProc("SetTextColor").Call(dc, 0xffffff)
 	rect.Left = t.scale(34)
-	trayUser.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(trayText(t.caption()))), ^uintptr(0), uintptr(unsafe.Pointer(&rect)), 0x824)
+	trayUser.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(trayText(t.model.Title))), ^uintptr(0), uintptr(unsafe.Pointer(&rect)), 0x824)
 	trayGDI.NewProc("SelectObject").Call(dc, old)
-	if t.routeLabel != "" && t.finishedAt.IsZero() {
-		x := t.scale(9) + int32(t.flowStep)*(t.width-t.scale(30))/11
-		segment := trayRect{x, t.height - t.scale(4), x + t.scale(12), t.height - t.scale(2)}
-		glow, _, _ := trayGDI.NewProc("CreateSolidBrush").Call(0xffce69)
-		trayUser.NewProc("FillRect").Call(dc, uintptr(unsafe.Pointer(&segment)), glow)
-		trayGDI.NewProc("DeleteObject").Call(glow)
-	}
 }
 
 func (t *widgetWindow) move(x, y int32) {
@@ -645,7 +557,6 @@ func (t *widgetWindow) adjust(op string) {
 		t.layout()
 	}
 	t.show()
-	t.refreshRouteTimer()
 	t.publish(true)
 }
 
@@ -719,8 +630,6 @@ func (t *widgetWindow) menu() {
 	switch op {
 	case "tray-open":
 		t.open()
-	case "show-routes":
-		requestWindowsRoutes()
 	default:
 		if !windowsWidgetAction(op) {
 			go handleMenuAction(op)

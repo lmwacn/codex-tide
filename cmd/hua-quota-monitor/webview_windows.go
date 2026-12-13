@@ -34,7 +34,7 @@ const panelUpdate = 0x8000 + 189
 var panelHWND atomic.Uintptr
 var panelLatest atomic.Pointer[string]
 var panelQueued atomic.Bool
-var winPanel, logPanel webPanel
+var winPanel webPanel
 
 type webPanel struct {
 	hwnd           uintptr
@@ -50,19 +50,8 @@ func updateWindowsPanel(encoded string) {
 	}
 }
 
-func requestWindowsRoutes() {
-	// WebView2 建窗会运行嵌套消息循环，必须等脚本回调返回。
-	traySend(trayRoutes, 0)
-}
-
 func nativeAction(action string) bool {
 	switch action {
-	case "show-routes":
-		requestWindowsRoutes()
-	case "copy-address":
-		if err := copyText("http://" + gatewayAddress + "/v1"); err != nil {
-			displayMessage("复制失败", err.Error())
-		}
 	case "github":
 		if err := openURL("https://github.com/lmwacn/codex-tide"); err != nil {
 			displayMessage("无法打开 GitHub", err.Error())
@@ -95,46 +84,25 @@ func (p *webPanel) message(message string) {
 	switch action {
 	case "ready":
 		p.ready = true
-		if p == &logPanel {
-			renderRouteLog()
-		} else {
-			panelRender()
-		}
+		panelRender()
 	case "close":
 		trayUser.NewProc("ShowWindow").Call(p.hwnd, 0)
 	default:
-		if p == &winPanel {
-			if action == "show-routes" {
-				requestWindowsRoutes()
-				return
-			}
-			go handleMenuAction(action)
-		}
+		go handleMenuAction(action)
 	}
 }
 
-func panelDocument(nonce string, history bool) string {
+func panelDocument(nonce string) string {
 	policy := "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-" + nonce + "'; base-uri 'none'; form-action 'none'\">"
 	head := strings.Replace(panelHTML, "<head>", "<head>"+policy, 1)
 	head = strings.Replace(head, `<link rel="stylesheet" href="style.css">`, "<style>"+panelCSS+"</style>", 1)
 	bridge := "window.tidePage='" + nonce + "';window.tideSend=a=>window.chrome.webview.postMessage(window.tidePage+':'+a);window.addEventListener('drop',e=>e.preventDefault());"
-	if history {
-		bridge += "window.tideHistory=true;"
-	}
 	return strings.Replace(head, `<script src="app.js"></script>`, "<script nonce=\""+nonce+"\">"+bridge+"\n"+panelJS+"\n</script>", 1)
 }
 
 func (p *webPanel) create(x, y int) error {
-	history := p == &logPanel
 	className, title := "Tide.AccountPanel", "Tide"
 	exStyle, style, width, height := uintptr(0x88), uintptr(0x82000000), uintptr(360), uintptr(580)
-	if history {
-		className, title = "Tide.RouteLog", "Tide · 全部请求"
-		// 独立的可调整大小窗口，焦点切回其他应用后继续保留。
-		exStyle, style = 0, 0x02cf0000
-		width, height = 0x80000000, 0
-		x, y = 0x80000000, 0
-	}
 	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
 		return err
 	}
@@ -184,10 +152,8 @@ func (p *webPanel) create(x, y int) error {
 		settings.PutIsZoomControlEnabled(false)
 	}
 	p.browser, p.hwnd = browser, hwnd
-	if !history {
-		panelHWND.Store(hwnd)
-	}
-	browser.NavigateToString(panelDocument(p.nonce, history))
+	panelHWND.Store(hwnd)
+	browser.NavigateToString(panelDocument(p.nonce))
 	return nil
 }
 
@@ -244,49 +210,6 @@ func showWindowsPanel(x, y int) {
 	winPanel.browser.Resize()
 	winPanel.browser.Focus()
 	panelRender()
-	go handleMenuAction("inspect-takeover")
-}
-
-func renderRouteLog() {
-	if !logPanel.ready {
-		return
-	}
-	visible, _, _ := trayUser.NewProc("IsWindowVisible").Call(logPanel.hwnd)
-	if visible == 0 {
-		return
-	}
-	// 日志窗口只接收路由记录，不传账号配置或设置。
-	rows, err := json.Marshal(tray.model.Panel.Routes)
-	if err != nil {
-		go displayMessage("无法更新请求日志", err.Error())
-		return
-	}
-	logPanel.browser.Eval("if(window.tidePage==='" + logPanel.nonce + "'){window.tideReceive({routes:" + string(rows) + "});}")
-}
-
-func showRouteLog() {
-	if logPanel.loading {
-		return
-	}
-	if logPanel.hwnd == 0 {
-		logPanel.loading = true
-		err := logPanel.create(0, 0)
-		logPanel.loading = false
-		if err != nil {
-			displayMessage("Tide 请求日志", err.Error())
-			return
-		}
-	}
-	h := logPanel.hwnd
-	mode := uintptr(5)
-	if minimized, _, _ := trayUser.NewProc("IsIconic").Call(h); minimized != 0 {
-		mode = 9
-	}
-	trayUser.NewProc("ShowWindow").Call(h, mode)
-	trayUser.NewProc("SetForegroundWindow").Call(h)
-	logPanel.browser.Resize()
-	logPanel.browser.Focus()
-	renderRouteLog()
 }
 
 func panelProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
@@ -303,9 +226,7 @@ func panelProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			trayUser.NewProc("ShowWindow").Call(hwnd, 0)
 		}
 	case 5:
-		if hwnd == logPanel.hwnd && logPanel.browser != nil {
-			logPanel.browser.Resize()
-		} else if hwnd == winPanel.hwnd && winPanel.browser != nil {
+		if hwnd == winPanel.hwnd && winPanel.browser != nil {
 			winPanel.browser.Resize()
 		}
 	}

@@ -37,13 +37,14 @@ func notices() ([]byte, error) {
 		fmt.Fprintf(&result, "===== %s =====\n\n%s\n\n", name, text)
 		return nil
 	}
-	if err := include("Go", filepath.Join(runtime.GOROOT(), "LICENSE")); err != nil {
-		return nil, err
+	root := runtime.GOROOT()
+	license := filepath.Join(root, "LICENSE")
+	// Homebrew 将 Go 工具链放在 libexec 中，许可证放在包根目录。
+	if _, err := os.Stat(license); os.IsNotExist(err) && filepath.Base(root) == "libexec" {
+		license = filepath.Join(filepath.Dir(root), "LICENSE")
 	}
-	for _, name := range []string{"NOTICE", "LICENSE", "Apache-2.0.txt"} {
-		if err := include("Magpie / "+name, "internal/magpie/"+name); err != nil {
-			return nil, err
-		}
+	if err := include("Go", license); err != nil {
+		return nil, err
 	}
 	// 只收集实际链接的模块，新增依赖缺许可证时让构建明确失败。
 	output, err := command("amd64", "list", "-deps", "-f", "{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}|{{.Dir}}{{end}}{{end}}", application).Output()
@@ -64,13 +65,8 @@ func notices() ([]byte, error) {
 		if err := include(name, filepath.Join(dir, file)); err != nil {
 			return nil, err
 		}
-		switch strings.Fields(name)[0] {
-		case "github.com/jchv/go-webview2":
+		if strings.HasPrefix(name, "github.com/jchv/go-webview2 ") {
 			if err := include("Microsoft WebView2Loader", filepath.Join(dir, "webviewloader/sdk/LICENSE.txt")); err != nil {
-				return nil, err
-			}
-		case "github.com/klauspost/compress":
-			if err := include("xxhash", filepath.Join(dir, "zstd/internal/xxhash/LICENSE.txt")); err != nil {
 				return nil, err
 			}
 		}

@@ -10,10 +10,19 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+func codexAppServer(ctx context.Context, binary, home string, options ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, binary, append([]string{"app-server"}, options...)...)
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "CODEX_HOME="+home, "PATH="+codexPath(binary))
+	configureCodexProcess(cmd)
+	return cmd
+}
 
 func webLogin(parent context.Context, onURL func(string)) ([]byte, error) {
 	cli, err := findCLI()

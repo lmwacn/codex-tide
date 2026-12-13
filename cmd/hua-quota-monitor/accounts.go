@@ -288,8 +288,7 @@ func (s accountStore) profiles(sync bool) ([]profile, error) {
 	return result, err
 }
 
-func (c *menuController) bootstrap() error {
-	s := c.store
+func (s accountStore) bootstrap() error {
 	if _, err := os.Lstat(filepath.Join(s.root, "state.json")); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -304,7 +303,7 @@ func (c *menuController) bootstrap() error {
 	if err != nil {
 		return err
 	}
-	return c.addRouted("current", "当前账号", data)
+	return s.add("current", "当前账号", data)
 }
 
 func (s accountStore) add(name, label string, data []byte) error {
@@ -396,34 +395,6 @@ func (s accountStore) change(name, action, label string, authData []byte) error 
 					}
 				}
 				return writePrivate(item.Path, authData)
-			case "activate":
-				target, err := readRegular(item.Path)
-				if err != nil {
-					return err
-				}
-				auth, err := decodeCredentials(target)
-				if err != nil {
-					return err
-				}
-				old, err := readRegular(s.canonical)
-				if err == nil {
-					oldAuth, err := decodeCredentials(old)
-					if err != nil {
-						return err
-					}
-					if sameAccount(oldAuth, auth) {
-						target = old
-					}
-					if err := s.snapshot(profiles, old, oldAuth); err != nil {
-						return err
-					}
-				} else if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				if err := writePrivate(s.canonical, target); err != nil {
-					return err
-				}
-				state.Current = &name
 			default:
 				return errors.New("未知账号操作")
 			}
@@ -431,25 +402,4 @@ func (s accountStore) change(name, action, label string, authData []byte) error 
 		}
 		return errors.New("账号不存在")
 	}, action != "reauthorize")
-}
-
-func (s accountStore) snapshot(profiles []profile, data []byte, auth credentials) error {
-	for _, item := range profiles {
-		if item.Active {
-			return writePrivate(item.Path, data)
-		}
-	}
-	file, err := os.CreateTemp(filepath.Join(s.root, "backups"), "canonical-*.auth.json")
-	if err != nil {
-		return err
-	}
-	path := file.Name()
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := writePrivate(path, data); err != nil {
-		os.Remove(path)
-		return err
-	}
-	return nil
 }

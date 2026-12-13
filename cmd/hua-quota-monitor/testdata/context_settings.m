@@ -5,6 +5,16 @@ static NSString *action;
 void quotaMenuAction(char *operation) { action = @(operation); }
 NSMenu *quota_menu_for_entries(NSArray *items) { abort(); }
 
+@interface TestPanel : QuotaPanelController
+@property(copy) NSArray *entries;
+@end
+@implementation TestPanel
+- (void)showMenu:(NSArray *)entries from:(NSView *)sender belowButton:(BOOL)below {
+    assert(below);
+    self.entries = entries;
+}
+@end
+
 static NSControl *findControl(NSView *view, NSString *identifier) {
     if ([view.identifier isEqual:identifier]) return (id)view;
     for (NSView *child in view.subviews) {
@@ -17,37 +27,49 @@ static NSControl *findControl(NSView *view, NSString *identifier) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        QuotaPanelController *panel = [[QuotaPanelController alloc] initWithButton:nil];
-        for (NSString *mode in @[@"smart", @"native", @"local"]) {
-            BOOL local = [mode isEqual:@"local"], native = [mode isEqual:@"native"];
-            for (NSNumber *busy in @[@NO, @YES]) {
-                NSString *model = busy.boolValue ? [@"x" stringByPaddingToLength:96 withString:@"x" startingAtIndex:0] : @"";
-                [panel updateModel:@{@"panel":@{@"compression_mode":mode, @"compression_model":model,
-                    @"takeover":@{@"busy":busy}, @"accounts":@[], @"address":@"http://localhost"}}];
-                NSView *routes = [panel makeRoutes];
-                assert(!findControl(routes, @"gateway-compression"));
-                assert(!findControl(routes, @"compression-model"));
-                NSView *settings = [panel makeSettings];
-                NSButton *edit = (id)findControl(settings, @"compression-model");
-                assert(!!edit == (!native && !local));
-                if (edit) {
-                    assert(edit.enabled == !busy.boolValue);
-                    assert([edit.accessibilityValue isEqual:model.length ? model : @"跟随当前模型"]);
-                }
-                for (NSString *value in @[@"native", @"local"]) {
-                    BOOL on = [mode isEqual:value];
-                    NSString *identifier = [@"gateway-compression:" stringByAppendingString:on ? @"smart" : value];
-                    NSSwitch *toggle = (id)findControl(settings, identifier);
-                    assert(toggle && toggle.state == on);
-                    assert(toggle.enabled == (!busy.boolValue && (on || [mode isEqual:@"smart"])));
-                    if (toggle.enabled) {
-                        toggle.state = !on;
-                        [toggle sendAction:toggle.action to:toggle.target];
-                        assert([action isEqual:identifier] && toggle.state == on);
-                    }
-                }
+        TestPanel *panel = [[TestPanel alloc] initWithButton:nil];
+        for (NSString *mode in @[@"smart", @"quota", @"expiry"]) {
+            NSDictionary *reset = @{@"mode":mode, @"enabled":@NO, @"minutes":@60, @"threshold":@0,
+                                    @"notify_after":@YES, @"notify_before":@NO, @"force":@NO};
+            [panel updateModel:@{@"panel":@{@"reset":reset, @"source":@"local", @"magpie_available":@YES,
+                                              @"settings":@[@{@"title":@"同步本地项目", @"action":@"sync"}]}}];
+            NSView *home = [panel makeContent];
+            assert(findControl(home, @"add-account"));
+            NSView *settings = [panel makeSettings];
+            assert(!!findControl(settings, @"reset-minutes") == ![mode isEqual:@"quota"]);
+            assert(!!findControl(settings, @"reset-threshold") == ![mode isEqual:@"expiry"]);
+            assert([(NSSwitch *)findControl(settings, @"reset-after") state] == NSControlStateValueOn);
+            for (NSString *identifier in @[@"reset-enable", @"reset-before", @"reset-after", @"reset-force",
+                                           @"reset-history", @"source:magpie", @"sync"]) {
+                NSControl *item = findControl(settings, identifier);
+                assert(item.enabled);
+                [item sendAction:item.action to:item.target];
+                assert([action isEqual:identifier]);
             }
         }
+        NSDictionary *sync = @{@"title":@"查看喜鹊账号", @"action":@"source:magpie"};
+        NSDictionary *manual = @{@"title":@"使用重置卡", @"action":@"reset-use:demo"};
+        NSDictionary *account = @{@"label":@"示例", @"name":@"demo", @"actions":@[@{@"action":@"select:demo"}, sync, manual]};
+        [panel updateModel:@{@"panel":@{@"source":@"local", @"accounts":@[account]}}];
+        NSButton *more = [NSButton buttonWithTitle:@"•••" target:nil action:nil];
+        more.identifier = @"demo";
+        [panel more:more];
+        assert([panel.entries isEqualToArray:(@[sync, manual])]);
+        NSArray *additions = @[@{@"title":@"添加到喜鹊…", @"action":@"magpie-add"},
+                               @{@"title":@"打开喜鹊", @"action":@"open-magpie"}];
+        [panel updateModel:@{@"panel":@{@"source":@"magpie", @"additions":additions, @"magpie_available":@YES,
+                                         @"reset":@{@"blocked":@"由喜鹊管理"}}}];
+        NSView *home = [panel makeContent];
+        NSButton *add = (id)findControl(home, @"add-account");
+        assert([add.title isEqual:@"添加账号"]);
+        [add sendAction:add.action to:add.target];
+        assert([panel.entries isEqualToArray:additions]);
+        NSView *settings = [panel makeSettings];
+        assert(!findControl(settings, @"reset-enable"));
+        assert(findControl(settings, @"source:local").enabled);
+        assert(findControl(settings, @"source:magpie").enabled);
+        [panel updateModel:@{@"panel":@{@"source":@"local", @"magpie_available":@NO}}];
+        assert(!findControl([panel makeSettings], @"source:magpie").enabled);
         [panel release];
     }
     return 0;
