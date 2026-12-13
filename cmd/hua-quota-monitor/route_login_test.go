@@ -56,3 +56,61 @@ func TestNativeLoginSeparateFromRoutePool(t *testing.T) {
 		t.Fatalf("登录文件发生变化或读取失败 %v", err)
 	}
 }
+
+func TestNewAccountRoutingPreference(t *testing.T) {
+	c := &menuController{store: newTestStore(t)}
+	add := func(id string) {
+		t.Helper()
+		if err := c.add(id, testAuth(id, "fixture")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("first")
+	add("second")
+	if got := strings.Join(c.gateway.settings.Accounts, ","); got != "first,second" || c.gateway.settings.Enabled {
+		t.Fatalf("新增账号 %s", got)
+	}
+	if err := c.gatewayAction("gateway-account", profile{ID: "first"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	restored := menuController{store: c.store}
+	restored.loadGateway()
+	ps, err := c.store.profiles(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range ps {
+		if p.ID == "first" {
+			if err := c.store.change(p.Name, "delete", "", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c = &restored
+	add("first")
+	if got := strings.Join(c.gateway.settings.Accounts, ","); got != "second" {
+		t.Fatalf("手动关闭后重新加入了 %s", got)
+	}
+}
+
+func TestOldDisabledAccountReimport(t *testing.T) {
+	c := menuController{store: newTestStore(t)}
+	if err := c.store.add("old", "旧账号", testAuth("old-id", "fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(c.gatewayFile("gateway.json"), []byte(`{"accounts":["other"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	c.loadGateway()
+	if err := c.store.change("old", "delete", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	restored := menuController{store: c.store}
+	restored.loadGateway()
+	if err := restored.add("重新导入", testAuth("old-id", "fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(restored.gateway.settings.Accounts, ",") != "other" {
+		t.Fatal("旧账号被重新勾选")
+	}
+}

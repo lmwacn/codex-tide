@@ -288,7 +288,8 @@ func (s accountStore) profiles(sync bool) ([]profile, error) {
 	return result, err
 }
 
-func (s accountStore) bootstrap() error {
+func (c *menuController) bootstrap() error {
+	s := c.store
 	if _, err := os.Lstat(filepath.Join(s.root, "state.json")); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -303,7 +304,7 @@ func (s accountStore) bootstrap() error {
 	if err != nil {
 		return err
 	}
-	return s.add("current", "当前账号", data)
+	return c.addRouted("current", "当前账号", data)
 }
 
 func (s accountStore) add(name, label string, data []byte) error {

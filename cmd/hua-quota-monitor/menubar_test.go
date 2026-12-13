@@ -177,13 +177,17 @@ func TestBootstrapRespectsDeletedLastAccount(t *testing.T) {
 	if err := os.WriteFile(store.canonical, testAuth("test-id", "test-token"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.bootstrap(); err != nil {
+	c := menuController{store: store}
+	if err := c.bootstrap(); err != nil {
 		t.Fatal(err)
+	}
+	if len(c.gateway.settings.Accounts) != 1 || c.gateway.settings.Accounts[0] != "test-id" {
+		t.Fatal("首次导入没有参与路由")
 	}
 	if err := store.change("current", "delete", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.bootstrap(); err != nil {
+	if err := c.bootstrap(); err != nil {
 		t.Fatal(err)
 	}
 	profiles, err := store.profiles(false)

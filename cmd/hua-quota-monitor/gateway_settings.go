@@ -31,6 +31,7 @@ type gatewaySettings struct {
 	Automatic        bool           `json:"automatic_mask"`
 	Enabled          bool           `json:"enabled"`
 	Accounts         []string       `json:"accounts"`
+	Excluded         []string       `json:"excluded_accounts,omitempty"`
 }
 
 type gatewayService struct {
@@ -143,6 +144,27 @@ func (c *menuController) loadGateway() {
 		c.gateway.loadErr = fmt.Errorf("无法读取 gateway.json，请修复后重启 Tide：%w", err)
 		c.gateway.problem = c.gateway.loadErr
 		return
+	}
+	// 旧版只保存勾选列表。先记住未勾选的账号，避免重新导入时恢复分配。
+	if settings.Excluded == nil {
+		profiles, e := c.store.profiles(false)
+		if e != nil {
+			c.gateway.loadErr = fmt.Errorf("读取原路由选择失败：%w", e)
+			c.gateway.problem = c.gateway.loadErr
+			return
+		}
+		for _, p := range profiles {
+			if p.ID != "" && !slices.Contains(settings.Accounts, p.ID) {
+				settings.Excluded = append(settings.Excluded, p.ID)
+			}
+		}
+		if len(settings.Excluded) > 0 {
+			if e = c.saveGatewaySettings(settings.gatewaySettings); e != nil {
+				c.gateway.loadErr = fmt.Errorf("保存原路由选择失败：%w", e)
+				c.gateway.problem = c.gateway.loadErr
+				return
+			}
+		}
 	}
 	c.gateway.settings = settings.gatewaySettings
 	if c.gateway.settings.Enabled {
@@ -286,6 +308,14 @@ func (s gatewaySettings) weight(id string) int {
 	return min(10, max(1, s.Weights[id]))
 }
 
+func (c *menuController) saveGatewaySettings(next gatewaySettings) error {
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	return writePrivate(c.gatewayFile("gateway.json"), data)
+}
+
 func (c *menuController) gatewayAction(op string, p profile, argument string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -329,6 +359,7 @@ func (c *menuController) gatewayActionLocked(op string, p profile, argument stri
 	next := c.gateway.settings
 	next.CompressionMode = next.compressionMode()
 	next.Accounts = slices.Clone(next.Accounts)
+	next.Excluded = slices.Clone(next.Excluded)
 	switch op {
 	case "reorder":
 		var order []string
@@ -398,6 +429,11 @@ func (c *menuController) gatewayActionLocked(op string, p profile, argument stri
 		}
 	case "gateway-mask":
 		next.Automatic = !next.Automatic
+	case "gateway-new-account":
+		if p.ID == "" || slices.Contains(next.Accounts, p.ID) || slices.Contains(next.Excluded, p.ID) {
+			return nil
+		}
+		next.Accounts = append(next.Accounts, p.ID)
 	case "gateway-account":
 		if p.ID == "" {
 			return errors.New("账号身份不可用")
@@ -407,17 +443,15 @@ func (c *menuController) gatewayActionLocked(op string, p profile, argument stri
 				return errors.New("请先关闭接管，或加入另一个账号")
 			}
 			next.Accounts = slices.Delete(next.Accounts, i, i+1)
+			next.Excluded = append(next.Excluded, p.ID)
 		} else {
+			next.Excluded = slices.DeleteFunc(next.Excluded, func(id string) bool { return id == p.ID })
 			next.Accounts = append(next.Accounts, p.ID)
 		}
 	default:
 		return errors.New("未知网关操作")
 	}
-	data, err := json.Marshal(next)
-	if err == nil {
-		err = writePrivate(c.gatewayFile("gateway.json"), data)
-	}
-	if err != nil {
+	if err := c.saveGatewaySettings(next); err != nil {
 		if op == "gateway-toggle" && next.Enabled {
 			c.gateway.server.Close()
 			c.gateway.server = nil

@@ -155,13 +155,13 @@ func run() error {
 			return err
 		}
 	}
-	bootstrapErr := store.bootstrap()
+	controller.portQueue = &rolloutQueue{home: filepath.Dir(store.canonical), root: store.root}
+	controller.loadGateway()
+	bootstrapErr := controller.bootstrap()
 	if bootstrapErr != nil {
 		displayMessage("无法添加当前账号", bootstrapErr.Error())
 	}
-	controller.portQueue = &rolloutQueue{home: filepath.Dir(store.canonical), root: store.root}
 	go controller.portQueue.maintain()
-	controller.loadGateway()
 	go controller.changeConnection("resume")
 	go controller.poll(max(60*time.Second, *interval))
 	runNative()
@@ -552,7 +552,21 @@ func (c *menuController) add(label string, data []byte) error {
 	for i := 2; containsProfile(profiles, alias); i++ {
 		alias = fmt.Sprintf("%s-%d", initial, i)
 	}
-	return c.store.add(alias, label, data)
+	return c.addRouted(alias, label, data)
+}
+
+func (c *menuController) addRouted(alias, label string, data []byte) error {
+	auth, err := decodeCredentials(data)
+	if err != nil {
+		return err
+	}
+	if err := c.store.add(alias, label, data); err != nil {
+		return err
+	}
+	if err := c.gatewayAction("gateway-new-account", profile{ID: auth.ID}, ""); err != nil {
+		return fmt.Errorf("账号已添加，自动加入路由失败：%w", err)
+	}
+	return nil
 }
 
 func (c *menuController) startLogin(label, target string, temporary bool) {
