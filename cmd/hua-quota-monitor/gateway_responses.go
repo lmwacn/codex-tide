@@ -36,6 +36,7 @@ type responseEvents struct {
 	line                  []byte
 	response              json.RawMessage
 	invalid               bool
+	frameEnded            bool
 	seals                 []string
 }
 
@@ -56,6 +57,9 @@ func (s *responseEvents) feed(chunk []byte) {
 }
 
 func (s *responseEvents) readLine() {
+	if s.response != nil && (len(s.line) == 0 || bytes.Equal(s.line, []byte("\r"))) {
+		s.frameEnded = true
+	}
 	line, ok := bytes.CutPrefix(s.line, []byte("data:"))
 	s.line = s.line[:0]
 	if !ok {
@@ -92,6 +96,7 @@ func (s *responseEvents) readLine() {
 		}
 	case "response.completed":
 		s.response = event.Response
+		s.frameEnded = false
 	case "response.failed", "response.incomplete", "error":
 		s.invalid = true
 	}
@@ -101,6 +106,10 @@ func (s *responseEvents) completed() bool {
 	if len(s.line) > 0 {
 		s.readLine()
 	}
+	return s.validCompletion()
+}
+
+func (s *responseEvents) validCompletion() bool {
 	var response struct{ ID, Status string }
 	return !s.invalid && json.Unmarshal(s.response, &response) == nil && response.ID != "" && response.Status == "completed"
 }

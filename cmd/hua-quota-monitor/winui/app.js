@@ -328,6 +328,7 @@
     if (c.problem) return ["接管异常","error"];
     if (c.reload_state) return [c.reload_state,c.retry_reload || c.reload_state.endsWith("失败") ? "error" : "wait"];
     if (!c.managed) return inactive;
+    if (c.conflict) return ["会话冲突","wait"];
     return c.failure ? ["转发异常","error"] : c.verified ? ["已接管","good"] : ["已配置","muted"];
   }
   function connection() {

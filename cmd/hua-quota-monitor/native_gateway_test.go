@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -48,7 +51,7 @@ func nativeCall(g *modelGateway, method, path string, body io.Reader, amend func
 func TestNativeGatewayAuthentication(t *testing.T) {
 	g := newNativeGateway(t, func(http.ResponseWriter, *http.Request) { t.Error("无效请求被转发") })
 	failed := 0
-	g.nativeFailed = func(code int) { failed = code }
+	g.nativeFailed = func(code int, _ bool) { failed = code }
 	g.verified = func() { t.Error("无效请求触发验证") }
 	if w := nativeCall(g, "GET", "/responses", nil, func(r *http.Request) { r.Header.Set("Upgrade", "websocket") }); w.Code != 426 || failed != 0 {
 		t.Fatal("WebSocket 回退错误")
@@ -99,7 +102,7 @@ func TestNativeGatewayCompressedStream(t *testing.T) {
 		})
 		verified, failed := false, 0
 		g.verified = func() { verified = true }
-		g.nativeFailed = func(code int) { failed = code }
+		g.nativeFailed = func(code int, _ bool) { failed = code }
 		w := nativeCall(g, "POST", "/responses", bytes.NewReader(payload), func(r *http.Request) { r.Header.Set("Content-Encoding", "zstd") })
 		if w.Code != 200 || verified != complete || (complete && failed != 0) || (!complete && failed != 502) {
 			t.Fatalf("code=%d verified=%v failed=%d", w.Code, verified, failed)
@@ -123,5 +126,85 @@ func TestNativeGatewayModelDirectory(t *testing.T) {
 	}
 	if w := nativeCall(g, "GET", "/models?client_version=0.177.3", nil, nil); w.Code != 200 || w.Header().Get("Set-Cookie") != "" || calls != 1 {
 		t.Fatal("查询目录失败")
+	}
+}
+
+type cancelAfterFlush struct {
+	*httptest.ResponseRecorder
+	cancel func()
+}
+
+func (w cancelAfterFlush) Flush() {
+	w.ResponseRecorder.Flush()
+	w.cancel()
+}
+
+func TestNativeCloseAfterFlush(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, deltaLine)
+			if complete {
+				fmt.Fprint(w, usageLine+"data: [DO")
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Error("未结束上游请求")
+			}
+		})
+		var final routeEntry
+		g.publish = func(row routeEntry) { final = row }
+		verified := false
+		g.verified = func() { verified = true }
+		r := httptest.NewRequest("POST", "http://"+g.host+nativePrefix+"/responses", strings.NewReader(`{"model":"test","input":"ok","stream":true}`))
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("Authorization", "Bearer fake-client")
+		r.Header.Set("Session-Id", "test-after-flush")
+		ctx, cancel := context.WithCancel(r.Context())
+		g.ServeHTTP(cancelAfterFlush{httptest.NewRecorder(), cancel}, r.WithContext(ctx))
+		cancel()
+		if verified != complete || final.interrupted == complete || (final.Tokens != nil) != complete || (len(g.sessions) > 0) != complete {
+			t.Fatalf("完成事件 %v 验证 %v 记录 %+v", complete, verified, final)
+		}
+	}
+}
+
+func TestNativeConflictKeepsVerification(t *testing.T) {
+	c := menuController{store: newTestStore(t), takeover: connectionState{Managed: true, Verified: true}}
+	srv := &http.Server{}
+	c.gateway.server = srv
+	raw, err := json.Marshal(takeoverSnapshot{Native: true, Verified: true, Key: c.gatewayFile("gateway.key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(c.store.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = writePrivate(c.gatewayFile(takeoverFile), raw); err != nil {
+		t.Fatal(err)
+	}
+	c.recordNativeFailure(srv, 409, true)
+	if !c.takeover.Verified || !c.takeover.Conflict || !strings.Contains(c.takeover.Failure, "409") {
+		t.Fatal(c.takeover)
+	}
+	c.markVerified(srv)
+	if !c.takeover.Verified || c.takeover.Conflict || c.takeover.Failure != "" {
+		t.Fatal(c.takeover)
+	}
+	c.recordNativeFailure(srv, 502, false)
+	if c.takeover.Verified || c.takeover.Conflict || !strings.Contains(c.takeover.Failure, "502") {
+		t.Fatal(c.takeover)
+	}
+}
+
+func TestNativeUpstreamConflict(t *testing.T) {
+	g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(409) })
+	failed := false
+	g.nativeFailed = func(code int, conflict bool) { failed = code == 409 && !conflict }
+	w := nativeCall(g, "POST", "/responses", strings.NewReader(`{"model":"test","input":"ok"}`), nil)
+	if !failed || w.Code != 409 {
+		t.Fatal("上游冲突被误判为本地绑定错误")
 	}
 }

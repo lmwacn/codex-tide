@@ -17,6 +17,7 @@ type connectionState struct {
 	ReloadState string `json:"reload_state,omitempty"`
 	ReloadHint  string `json:"reload_hint,omitempty"`
 	RetryReload bool   `json:"retry_reload,omitempty"`
+	Conflict    bool   `json:"conflict,omitempty"`
 	Failure     string `json:"failure,omitempty"`
 	Managed     bool   `json:"managed"`
 	Verified    bool   `json:"verified"`
@@ -52,16 +53,22 @@ func (c *menuController) verificationLocked(verified bool) error {
 	return writePrivate(path, data)
 }
 
-func (c *menuController) recordNativeFailure(server *http.Server, code int) {
+func (c *menuController) recordNativeFailure(server *http.Server, code int, conflict bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.takeover
 	if c.gateway.server != server || !s.Managed {
 		return
 	}
+	s.Conflict = conflict
 	s.Failure = fmt.Sprintf("最近请求失败（HTTP %d），请查看路由记录", code)
 	if code == 200 || code == 0 {
 		s.Failure = "最近一次响应未完整结束，请重试"
+	}
+	if s.Conflict {
+		s.Failure = "会话无法续接（409），请查看「全部」或新建会话"
+		c.renderLocked()
+		return
 	}
 	if code == 403 {
 		s.Failure = "登录状态不匹配，请检查 Codex 当前账号"
@@ -79,8 +86,9 @@ func (c *menuController) markVerified(server *http.Server) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.takeover
-	if c.gateway.server == server && s.Managed && !s.Verified && s.Problem == "" {
+	if c.gateway.server == server && s.Managed && (!s.Verified || s.Conflict) && s.Problem == "" {
 		s.Verified = true
+		s.Conflict = false
 		s.Failure = ""
 		if err := c.verificationLocked(true); err != nil {
 			s.Failure = "转发成功，但验证记录保存失败"
@@ -221,6 +229,7 @@ func (c *menuController) changeConnection(op string) error {
 		if !managed {
 			c.takeover.Verified = false
 			c.takeover.Failure = ""
+			c.takeover.Conflict = false
 		} else {
 			var prior takeoverSnapshot
 			raw, e := readRegular(c.gatewayFile(takeoverFile))

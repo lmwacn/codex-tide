@@ -20,9 +20,9 @@ const nativePrefix = "/native/v1"
 
 type nativeLoginKey struct{}
 
-func (g *modelGateway) reportNativeFailure(code int) {
+func (g *modelGateway) reportNativeFailure(code int, conflict bool) {
 	if g.nativeFailed != nil {
-		g.nativeFailed(code)
+		g.nativeFailed(code, conflict)
 	}
 }
 

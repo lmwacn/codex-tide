@@ -216,7 +216,7 @@ func (c *menuController) listenGateway() error {
 		defer c.mu.Unlock()
 		return c.acceptsNativeLocked() && c.takeover.Problem == "" && c.gateway.server == server
 	}
-	g.nativeFailed = func(code int) { c.recordNativeFailure(server, code) }
+	g.nativeFailed = func(code int, conflict bool) { c.recordNativeFailure(server, code, conflict) }
 	g.verified = func() { c.markVerified(server) }
 	c.gateway.server = server
 	ctx, cancel := context.WithCancel(context.Background())

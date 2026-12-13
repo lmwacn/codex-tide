@@ -47,13 +47,14 @@ static NSString *takeover_status(NSDictionary *connection, NSString *inactive) {
     if ([connection[@"problem"] length]) return @"接管异常";
     if ([connection[@"reload_state"] length]) return connection[@"reload_state"];
     if (![connection[@"managed"] boolValue]) return inactive;
+    if ([connection[@"conflict"] boolValue]) return @"会话冲突";
     if ([connection[@"failure"] length]) return @"转发异常";
     return [connection[@"verified"] boolValue] ? @"已接管" : @"已配置";
 }
 
 static NSColor *takeover_tint(NSString *state) {
     if ([state hasSuffix:@"失败"] || [state hasSuffix:@"异常"]) return NSColor.systemRedColor;
-    if ([state isEqual:@"等待空闲"]) return NSColor.systemOrangeColor;
+    if ([state isEqual:@"等待空闲"] || [state isEqual:@"会话冲突"]) return NSColor.systemOrangeColor;
     if ([state isEqual:@"已接管"] || [state isEqual:@"网关运行中"]) return [NSColor colorWithRed:0.04 green:0.48 blue:0.27 alpha:1];
     if ([state isEqual:@"未接管"] || [state isEqual:@"网关已关闭"] || [state isEqual:@"处理中…"]) return NSColor.secondaryLabelColor;
     return NSColor.systemBlueColor;

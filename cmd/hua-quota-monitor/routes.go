@@ -25,6 +25,7 @@ type routeEntry struct {
 	Duration     string      `json:"duration"`
 	elapsed      time.Duration
 	interrupted  bool
+	delivered    bool
 	localHistory bool
 	userTurn     bool
 

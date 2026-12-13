@@ -44,7 +44,7 @@ type modelGateway struct {
 	localReads                    sync.Mutex
 	nativeAuthFile                string
 	nativeEnabled                 func() bool
-	nativeFailed                  func(int)
+	nativeFailed                  func(int, bool)
 	stopping                      atomic.Bool
 	verified                      func()
 	publish                       func(routeEntry)
@@ -112,7 +112,7 @@ func (g *modelGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			trace.Failure = "上游拒绝了过大的请求"
 		}
 		trace.Duration = formatRouteDuration(trace.elapsed)
-		trace.interrupted = trace.interrupted || r.Context().Err() != nil
+		trace.interrupted = trace.interrupted || (!trace.delivered && trace.Code < 400 && r.Context().Err() != nil)
 		trace.Status = fmt.Sprintf("HTTP %d · %s", trace.Code, trace.Duration)
 		if trace.interrupted {
 			trace.Tokens = nil
@@ -123,7 +123,7 @@ func (g *modelGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if code < 300 {
 				code = 502
 			}
-			g.reportNativeFailure(code)
+			g.reportNativeFailure(code, code == http.StatusConflict && recorded.failure != "")
 		}
 		g.notifyRoute(trace)
 	}()
@@ -715,18 +715,23 @@ func (g *modelGateway) attempt(upstream context.Context, w http.ResponseWriter, 
 				trace.interrupted = true
 				break
 			}
+			// Codex 收到完整结束事件后会立即断开，无须等待上游关闭连接。
+			if native && measure && events.frameEnded && events.validCompletion() {
+				trace.delivered = true
+				break
+			}
 		}
 		if err != nil {
 			trace.interrupted = err != io.EOF
 			break
 		}
 	}
-	if !success || trace.interrupted || r.Context().Err() != nil {
+	if !success || trace.interrupted || (!trace.delivered && r.Context().Err() != nil) {
 		return false
 	}
 	// 原生响应可能在 HTTP 200 后返回失败事件，不能把试探账号写成会话归属。
 	if measure {
-		if !events.completed() {
+		if !trace.delivered && (native || !events.completed()) {
 			if native {
 				trace.interrupted = true
 			}
