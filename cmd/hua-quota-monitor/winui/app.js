@@ -7,7 +7,7 @@
   const primary = $("#primary"), refresh = $("#refresh"), popup = $("#popup"), shade = $("#shade");
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   const scroll = [0, 0, 0];
-  let page = 0, expanded, showAll = false, model = {}, panel = {}, dragging, anchor;
+  let page = 0, expanded, model = {}, panel = {}, dragging, anchor;
   let queued, signature, selecting = false;
 
   function el(tag, cls = "", text = "") {
@@ -157,7 +157,6 @@
       if (anchor) dismiss();
       else if (dragging) endDrag(false);
       else if (!search.hidden && search.value) {search.value = "";search.oninput();}
-      else if (showAll) navigate(1);
       else send("close");
       e.preventDefault();
     } else if (anchor && e.key === "Tab") {
@@ -339,7 +338,12 @@
   function routeEntry(r) {
     const item = el("article","request"), usage = r.tokens;
     const open = expanded === r.id;
-    const title = button("","row",() => {expanded = open ? undefined : r.id;render();});
+    item.dataset.id = r.id;
+    const title = button("","row",() => {
+      expanded = open ? undefined : r.id;
+      requestHistory(panel.routes);
+      main.querySelector('[data-id="'+r.id+'"] button')?.focus({preventScroll:true});
+    });
     title.setAttribute("aria-expanded",open);
     const good = r.code >= 200 && r.code < 300 && !r.status.startsWith("已中断");
     const dot = el("i","dot " + (r.status==="处理中" ? "wait" : good ? "good" : "error"));
@@ -404,26 +408,30 @@
     const shared = "续接时摘录可能发给参与账号。";
     const hint = el("p","muted model-state",mode==="native" ?
       "由 Codex 原生压缩，加密摘要可能只能由原账号续接。" :
-      (mode==="local" ? "在本机摘录，不调用模型压缩。" : "自动生成摘要，会消耗模型额度。失败时改用本地摘录。")+shared);
+      (mode==="local" ? "在本机摘录，不调用模型压缩。" : "自动摘要消耗额度，必要时重试一次，失败后尝试本地摘录。")+shared);
     hint.id = "compression-hint";
     main.append(hint);
   }
 
   function requestHistory(rows) {
-    const back = button("‹ 返回","link",()=>navigate(1));
-    const bar = row(back,el("h3","","全部请求"));
-    bar.classList.add("history-bar");
-    main.append(bar);
+    const previous = main.scrollTop;
+    const focused = document.activeElement?.closest(".request")?.dataset.id;
+    const visible = previous>0 && [...main.children].find(item=>item.getBoundingClientRect().bottom>main.getBoundingClientRect().top);
+    const top = visible && visible.getBoundingClientRect().top;
+    main.replaceChildren(...rows.map(routeEntry));
     if (!rows.length) main.append(el("p","empty","暂无网关请求"));
-    for (const r of rows) main.append(routeEntry(r));
+    const anchorRow = visible && main.querySelector('[data-id="'+visible.dataset.id+'"]');
+    if (anchorRow) main.scrollTop+=anchorRow.getBoundingClientRect().top-top;
+    else main.scrollTop=previous;
+    if (focused) main.querySelector('[data-id="'+focused+'"] button')?.focus({preventScroll:true});
   }
   function liveRoute(rows) {
     const active = rows.filter(entry=>entry.status==="处理中");
     const title = active.length ? "实时转发 · "+active.length+" 个处理中" : "实时转发";
-    const head = row(el("h3","",title),button("全部 ›","link",()=>navigate(1,true)));
+    const head = row(el("h3","",title),button("全部 ›","link","show-routes"));
     head.classList.add("split","requests");
     main.append(head);
-    const r = active[0] || rows[0];
+    const r = active.find(item=>item.accounts?.length) || active[0] || rows[0];
     if (!r) {
       main.append(el("p","empty","暂无网关请求"));
       return;
@@ -433,7 +441,7 @@
     const account = r.accounts?.at(-1)?.replace(/ \(\d{3}\)$/,"") || (pending?"正在分配":"尚未转发");
     const flow = row(text(r.model || "请求"),el("i","flow-wire"),text(account));
     flow.classList.add("flow",pending?"live":good?"good":"error");
-    const info = row(text(r.time),text(r.status));
+    const info = row(text(r.strategy || r.time),text(r.status));
     info.classList.add("split","muted");
     const card = el("section","card live-route");
     card.append(flow,info);
@@ -441,7 +449,6 @@
   }
   function routes() {
     const rows = panel.routes || [];
-    if (showAll) return requestHistory(rows);
     const running = panel.gateway_running, c = panel.takeover || {};
     const gateway = el("section","card");
     const top = row(el("h2","","本地网关"),toggle("本地网关",running,"gateway-toggle",c.busy));
@@ -457,7 +464,7 @@
       strategy.append(control);
     });
     const summary = !running ? "开启网关后可在「账号」页选择参与账号" : !panel.participating ?
-      "请到「账号」页勾选参与路由的账号" : "参与账号 "+panel.participating+"　可用账号 "+panel.available;
+      "请到「账号」页勾选参与路由的账号" : "参与账号 "+panel.participating+"　可用账号 "+panel.available+(panel.active ? "　当前登录 "+panel.active : "");
     gateway.append(top,address,strategy,el("p","description muted"+(panel.gateway_error?" error":""),panel.gateway_error||summary));
     const take = el("section","card");
     const [state,cls] = c.busy && !c.problem && !c.reload_state ? ["处理中…",""] : takeoverStatus(c,["未接管","muted"]);
@@ -546,23 +553,17 @@
     group("关于 Tide",setting("检查更新","download","check-release:1.0","v1.0"),setting("GitHub","link","github"));
   }
 
-  function navigate(next, history=false) {
-    if (dragging || (page===next && history===showAll)) return;
-    if (!showAll) scroll[page] = main.scrollTop;
-    const withinRoutes = page===1 && next===1;
-    showAll = history;
+  function navigate(next) {
+    if (dragging || page===next) return;
+    scroll[page] = main.scrollTop;
     page=next;
     tabs.style.setProperty("--index",page);
     [...tabs.children].forEach((tab,i)=> i===page ? tab.setAttribute("aria-current","page") : tab.removeAttribute("aria-current"));
-    main.setAttribute("aria-label",showAll?"全部请求":tabs.children[page].textContent);
-    render(showAll ? 0 : scroll[page]);
-    if (withinRoutes) main.querySelector(showAll ? ".history-bar button" : ".requests button")?.focus({preventScroll:true});
-    if (!motion.matches) {
-      const shift = withinRoutes ? (showAll ? 24 : -24) : 0;
-      main.animate([{opacity:.35, transform:"translateX("+shift+"px)"},{opacity:1,transform:"none"}],{duration:160,easing:"ease-out"});
-    }
+    main.setAttribute("aria-label",tabs.children[page].textContent);
+    render(scroll[page]);
+    if (!motion.matches) main.animate([{opacity:.35},{opacity:1}],{duration:160,easing:"ease-out"});
     if (page===2) send("inspect-settings");
-    if (page===1 && !withinRoutes) send("inspect-takeover");
+    if (page===1) send("inspect-takeover");
   }
   function render(offset=main.scrollTop) {
     if (!model.panel) return;
@@ -599,11 +600,24 @@
     if (signature!==nextSignature || !prior.accounts) render();
     signature=nextSignature;
   }
+  if (window.tideHistory) {
+    $("header").hidden = $("footer").hidden = true;
+    document.title = "Tide · 全部请求";
+    main.className = "history";
+    main.setAttribute("aria-label","全部请求");
+    window.tideReceive = data => {
+      const rows = data.routes || [];
+      const key = JSON.stringify(rows);
+      if (key===signature) return;
+      signature=key;
+      panel.routes=rows;
+      requestHistory(rows);
+    };
+    send("ready");
+    return;
+  }
   window.tideReceive = data => {
-    if (data?.page==="routes" || data==="show-routes") {
-      if (anchor) dismiss();
-      if (showAll) render(0); else navigate(1,true);
-    } else if (data?.panel) update(data);
+    if (data?.panel) update(data);
   };
   if (!window.tideSend) bridge?.addEventListener("message",e=>window.tideReceive(e.data));
   [...tabs.children].forEach((tab,i)=>tab.onclick=()=>navigate(i));

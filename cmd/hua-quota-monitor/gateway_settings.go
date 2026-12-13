@@ -127,6 +127,9 @@ func (c *menuController) loadGateway() {
 	if err == nil && settings == nil {
 		err = errors.New("配置为空")
 	}
+	if err == nil && settings.Weighted && settings.RoundRobin {
+		err = errors.New("按权重和轮询不能同时启用")
+	}
 	if err == nil {
 		// 旧版本只开启本地恢复时，保留不调用模型生成摘要的选择。
 		if settings.CompressionMode == "" && settings.LocalRecovery && !settings.PortableSummary {
@@ -243,7 +246,7 @@ func (c *menuController) gatewayAccountsLocked() []routeAccount {
 			}
 		}
 		if left > 0 {
-			a := routeAccount{profile: p, remaining: left, roundRobin: c.gateway.settings.RoundRobin}
+			a := routeAccount{profile: p, remaining: left, priority: priorityFor(q.Windows, time.Now()), roundRobin: c.gateway.settings.RoundRobin}
 			if c.gateway.settings.Weighted {
 				a.weight = c.gateway.settings.weight(p.ID)
 			}

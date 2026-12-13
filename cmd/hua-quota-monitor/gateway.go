@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -26,6 +27,7 @@ const gatewayBodyLimit = 16 << 20
 type routeAccount struct {
 	profile
 	remaining  float64
+	priority   quotaPriority
 	weight     int
 	roundRobin bool
 }
@@ -204,18 +206,7 @@ func (g *modelGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer bucket.Unlock()
 	}
 	if portable {
-		if model != "" && mode != "local" {
-			trace.Model = routeModel(model)
-		}
-		key := ""
-		if session != "" && trace.Model != "" && mode != "local" {
-			key = trace.Model + "\x00" + session
-		}
-		held := g.compactFails.held(key)
-		if mode == "local" || held {
-			if held {
-				trace.Strategy = "模型摘要连续失败，暂停调用"
-			}
+		if mode == "local" {
 			if bound && mayHaveCheckpoint(body) {
 				body, _, err = g.restoreSummary(r, body, mask, &trace, nil)
 				if err != nil {
@@ -224,12 +215,20 @@ func (g *modelGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !g.serveLocalCompact(w, r, body, &trace) {
-				if held {
-					gatewayError(w, 400, "模型摘要连续失败且无法本地摘录，请稍后重试或更换压缩模型")
-				} else {
-					gatewayError(w, 409, "缺少可摘录的对话或存在原账号专属引用，请关闭仅本地摘录或使用原生压缩")
-				}
+				gatewayError(w, 409, "缺少可摘录的对话或存在原账号专属引用，请关闭仅本地摘录或使用原生压缩")
 			}
+			return
+		}
+		if model != "" {
+			trace.Model = routeModel(model)
+		}
+		key := ""
+		if session != "" && trace.Model != "" {
+			key = trace.Model + "\x00" + session
+		}
+		if g.compactFails.held(key) {
+			trace.Strategy = "模型摘要连续失败，暂停调用"
+			gatewayError(w, 400, "模型摘要连续失败，请稍后重试或更换压缩模型")
 			return
 		}
 		defer func() {
@@ -282,7 +281,7 @@ func (g *modelGateway) prepare(r *http.Request, raw []byte, mask textMask, trace
 	if mask != nil {
 		mask = observedMask{mask, trace}
 	}
-	body, session, bound, err := prepareModelRequest(raw, mask, r.Header.Get("Session_id"), scan)
+	body, session, bound, err := prepareModelRequest(raw, mask, r.Header.Get("Session_id"), trace, scan)
 	if err != nil {
 		trace.Privacy = "检查未完成"
 	}
@@ -321,6 +320,11 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 		if (a.ID == oldID) != (b.ID == oldID) {
 			return a.ID == oldID
 		}
+		if !a.roundRobin && a.weight == 0 {
+			if rank := a.priority.compare(b.priority); rank != 0 {
+				return rank < 0
+			}
+		}
 		if g.load[a.ID] != g.load[b.ID] {
 			return g.load[a.ID] < g.load[b.ID]
 		}
@@ -328,11 +332,11 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 	})
 	eligible := accounts[:0]
 	for _, a := range accounts {
-		if !tried[a.ID] && !g.cooldown[a.ID].After(now) && (!bound || oldID == a.ID) {
+		if !tried[a.ID] && !g.cooldown[a.ID].After(now) {
 			eligible = append(eligible, a)
 		}
 	}
-	if len(eligible) == 0 {
+	if len(eligible) == 0 || (bound && eligible[0].ID != oldID) {
 		if bound {
 			return routeAccount{}, "原会话账号不可用"
 		}
@@ -347,7 +351,7 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 		g.lastRoundRobin = ""
 	}
 	switch {
-	case pick.ID == oldID:
+	case pick.ID == oldID && (pick.weight == 0 || pick.roundRobin):
 		strategy = "沿用原会话"
 	case pick.roundRobin:
 		// 用稳定的账号标识确定轮次，避免实时负载和界面排序改变顺序。
@@ -358,7 +362,11 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 		strategy = "轮询"
 	case pick.weight > 0:
 		strategy = "按权重"
-		// 只对新分配计权，已有会话继续使用原账号。
+		// 沿用会话时按实际承接账号扣分，后续分配补足其他账号的份额。
+		kept := pick.ID == oldID
+		if kept {
+			strategy = "沿用原会话"
+		}
 		weights := make(map[string]int, len(eligible))
 		for _, a := range eligible {
 			weights[a.ID] = a.weight
@@ -371,7 +379,7 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 		for _, a := range eligible {
 			total += a.weight
 			g.scores[a.ID] += a.weight
-			if g.scores[a.ID] > g.scores[pick.ID] {
+			if !kept && g.scores[a.ID] > g.scores[pick.ID] {
 				pick = a
 			}
 		}
@@ -384,6 +392,9 @@ func (g *modelGateway) reserve(previous gatewayRoute, bound bool, tried map[stri
 func (g *modelGateway) forward(w http.ResponseWriter, r *http.Request, body []byte, session string, bound bool, trace *routeEntry, mask textMask, portable bool) {
 	tried := map[string]bool{}
 	previous := g.previousRoute(session)
+	if !bound && !portable && !previous.Replay && previous.CacheKnown && (!previous.Warm || time.Since(previous.Seen) > time.Hour) && trace.userTurn {
+		previous = gatewayRoute{}
+	}
 	native := strings.HasPrefix(r.URL.Path, nativePrefix+"/")
 	var owner gatewayRoute
 	if native && bound {
@@ -440,6 +451,13 @@ func (g *modelGateway) forward(w http.ResponseWriter, r *http.Request, body []by
 	}
 	if native && bound && replay && !transferred {
 		body, bound = portableHistory(body)
+	}
+	// 所有模型尝试共享预算。超时只能取消上游调用，不能取消客户端的本地摘录。
+	upstream := r.Context()
+	if portable {
+		var cancel context.CancelFunc
+		upstream, cancel = context.WithTimeout(upstream, compactWithin)
+		defer cancel()
 	}
 	for r.Context().Err() == nil {
 		a, strategy := g.reserve(previous, bound, tried)
@@ -514,7 +532,7 @@ func (g *modelGateway) forward(w http.ResponseWriter, r *http.Request, body []by
 			return
 		}
 		tried[a.ID] = true
-		retry := g.attempt(w, r, body, session, a, replay, trace, mask, portable, false)
+		retry := g.attempt(upstream, w, r, body, session, a, replay, trace, mask, portable, false)
 		g.mu.Lock()
 		g.load[a.ID]--
 		g.mu.Unlock()
@@ -524,7 +542,7 @@ func (g *modelGateway) forward(w http.ResponseWriter, r *http.Request, body []by
 	}
 }
 
-func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []byte, session string, a routeAccount, replay bool, trace *routeEntry, mask textMask, portable, retried bool) bool {
+func (g *modelGateway) attempt(upstream context.Context, w http.ResponseWriter, r *http.Request, body []byte, session string, a routeAccount, replay bool, trace *routeEntry, mask textMask, portable, retried bool) bool {
 	raw, err := readRegular(a.Path)
 	if err != nil {
 		return true
@@ -533,7 +551,7 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 	if err != nil || auth.ID != a.ID {
 		return true
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.upstream, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(upstream, http.MethodPost, g.upstream, bytes.NewReader(body))
 	if err != nil {
 		gatewayError(w, 500, "网关上游地址无效")
 		return false
@@ -585,12 +603,33 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 		if !bytes.Equal(next, body) && g.stillEligible(a.ID) {
 			response.Body.Close()
 			trace.Strategy += " → " + label
-			return g.attempt(w, r, next, session, a, true, trace, mask, portable, true)
+			return g.attempt(upstream, w, r, next, session, a, true, trace, mask, portable, true)
 		}
 	}
 	if response.StatusCode == 401 {
 		g.backoff(a.ID, time.Minute)
 		return true
+	}
+	var summary []byte
+	var summaryErr error
+	if portable {
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			summary, summaryErr = portableSummaryResponse(response.Body, body, trace)
+		}
+		if !retried && (errors.Is(summaryErr, errEmptySummary) || summaryCompatibilityError(response)) &&
+			upstream.Err() == nil && g.stillEligible(a.ID) {
+			if plain := plainSummaryRequest(body); plain != nil {
+				response.Body.Close()
+				summary, summaryErr = g.retryPlainSummary(req, plain, body, a.ID, name, trace)
+				if summaryErr != nil {
+					if !g.serveLocalCompact(w, r, body, trace) {
+						gatewayError(w, 502, "纯文本摘要失败，无法安全摘录")
+					}
+					return false
+				}
+				response.StatusCode = http.StatusOK
+			}
+		}
 	}
 	if portable && response.StatusCode >= 400 && response.StatusCode != 429 && g.serveLocalCompact(w, r, body, trace) {
 		return false
@@ -602,25 +641,12 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 			gatewayError(w, 502, "无法读取上游限额响应")
 			return false
 		}
-		var limit struct {
-			Error struct {
-				Type, Code string
-				ResetsAt   int64 `json:"resets_at"`
-			}
-		}
-		if json.Unmarshal(data, &limit) == nil && (limit.Error.Type == "usage_limit_reached" || limit.Error.Code == "insufficient_quota") {
-			delay := time.Until(time.Unix(limit.Error.ResetsAt, 0))
-			if delay <= 0 {
-				delay = time.Minute
-			}
-			g.backoff(a.ID, delay)
-			if portable && g.serveLocalCompact(w, r, body, trace) {
-				return false
-			}
-			return true
-		}
+		exhausted := g.applyLimit(a.ID, response.Header, data)
 		if portable && g.serveLocalCompact(w, r, body, trace) {
 			return false
+		}
+		if exhausted {
+			return true
 		}
 		w.Header().Set("Retry-After", response.Header.Get("Retry-After"))
 		gatewayError(w, 429, "上游暂时限流，请稍后重试")
@@ -633,11 +659,10 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 	success := response.StatusCode >= 200 && response.StatusCode < 300
 	compact := portable || strings.HasSuffix(r.URL.Path, "/responses/compact")
 	if compact && success {
-		decode := compactResponse
-		if portable {
-			decode = portableSummaryResponse
+		result, err := summary, summaryErr
+		if !portable {
+			result, err = compactResponse(response.Body, body, trace)
 		}
-		result, err := decode(response.Body, body, trace)
 		if err != nil {
 			if portable && g.canRecover() && r.Context().Err() == nil && g.serveLocalCompact(w, r, body, trace) {
 				return false
@@ -716,7 +741,7 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 		}
 	}
 	if !trace.interrupted && session != "" {
-		if err := g.rememberSession(session, a.ID, replay); err != nil {
+		if err := g.rememberSession(session, a.ID, replay, trace.Tokens); err != nil {
 			trace.Strategy += " · 会话绑定未能保存"
 		}
 	}
@@ -726,7 +751,9 @@ func (g *modelGateway) attempt(w http.ResponseWriter, r *http.Request, body []by
 func (g *modelGateway) backoff(id string, delay time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.cooldown[id] = time.Now().Add(delay)
+	if until := time.Now().Add(delay); until.After(g.cooldown[id]) {
+		g.cooldown[id] = until
+	}
 }
 
 func readGatewayWords(path string) (*strings.Replacer, error) {

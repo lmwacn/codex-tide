@@ -133,6 +133,13 @@ func portableSummaryResponse(stream io.Reader, body []byte, trace *routeEntry) (
 	if err := json.Unmarshal(events.response, &response); err != nil {
 		return nil, err
 	}
+	if stats := events.tokens(); stats != nil {
+		if trace.Tokens != nil {
+			stats.add(trace.Tokens)
+			stats.Speed = stats.rate()
+		}
+		trace.Tokens = stats
+	}
 	if len(response.Output) == 0 {
 		response.Output = done
 	}
@@ -156,7 +163,7 @@ func portableSummaryResponse(stream io.Reader, body []byte, trace *routeEntry) (
 		return nil, errors.New("摘要超过长度限制")
 	}
 	if summary == "" {
-		return nil, errors.New("模型返回空摘要")
+		return nil, errEmptySummary
 	}
 	var request struct{ Input []summaryInput }
 	if err := json.Unmarshal(body, &request); err != nil {
@@ -189,6 +196,5 @@ func portableSummaryResponse(stream io.Reader, body []byte, trace *routeEntry) (
 	if len(response.Usage) > 0 {
 		result["usage"] = response.Usage
 	}
-	trace.Tokens = events.tokens()
 	return json.Marshal(result)
 }

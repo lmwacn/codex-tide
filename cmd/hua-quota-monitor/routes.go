@@ -26,6 +26,7 @@ type routeEntry struct {
 	elapsed      time.Duration
 	interrupted  bool
 	localHistory bool
+	userTurn     bool
 
 	compactStatus int // 模型摘要的结果，独立于本地摘录返回的 HTTP 状态。
 

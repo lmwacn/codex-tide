@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/lmwacn/codex-tide/internal/magpie/codexsummary"
@@ -19,6 +20,9 @@ import (
 const codexSummaryPrefix = codexsummary.Prefix
 const tideSummaryMark = "tide1:"
 const maxHandoff = 256 << 10
+
+// 喜鹊等待压缩摘要的上限。超时后由网关按现有安全策略转本地摘录或返回错误。
+const compactWithin = 4 * time.Minute
 
 func streamCompact(r *http.Request) bool { return !strings.HasSuffix(r.URL.Path, "/responses/compact") }
 

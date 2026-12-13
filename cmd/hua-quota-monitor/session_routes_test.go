@@ -71,7 +71,7 @@ func TestSessionReplayAndRestart(t *testing.T) {
 	replay("alpha")
 	g.mu.Lock()
 	for key, entry := range g.sessions {
-		entry.Seen = time.Now().Add(-25 * time.Hour)
+		entry.Seen = time.Now().Add(-sessionLifetime - time.Second)
 		g.sessions[key] = entry
 	}
 	g.mu.Unlock()
@@ -153,11 +153,11 @@ func TestNativeUnboundCompaction(t *testing.T) {
 	if code := send(); code != 200 || len(calls) != 1 || <-calls != "fake-tide" {
 		t.Fatal("未使用已验证的登录账号续接", code)
 	}
-	_, session, _, _ := prepareModelRequest([]byte(body), nil, "private-session")
+	_, session, _, _ := prepareModelRequest([]byte(body), nil, "private-session", nil)
 	if g.previousRoute(session).Account != g.accountHash("fake-tide") {
 		t.Fatal("续接后未绑定")
 	}
-	if err := g.rememberSession(session, "unavailable", false); err != nil {
+	if err := g.rememberSession(session, "unavailable", false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if code := send(); code != 409 || len(calls) != 0 {

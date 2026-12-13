@@ -128,7 +128,7 @@ func TestGatewayStopsBeforeForwarding(t *testing.T) {
 }
 
 func TestGatewayNestedJSON(t *testing.T) {
-	data, _, _, err := prepareModelRequest([]byte(`{"input":[{"arguments":"{\"text\":\"\\u9879\\u76ee\"}"}],"number":9007199254740993}`), strings.NewReplacer("项目", "[REDACTED]"), "")
+	data, _, _, err := prepareModelRequest([]byte(`{"input":[{"arguments":"{\"text\":\"\\u9879\\u76ee\"}"}],"number":9007199254740993}`), strings.NewReplacer("项目", "[REDACTED]"), "", nil)
 	if err != nil || !bytes.Contains(data, []byte("[REDACTED]")) || !bytes.Contains(data, []byte("9007199254740993")) {
 		t.Fatalf("脱敏后的 JSON：%s %v", data, err)
 	}
@@ -389,7 +389,7 @@ func TestRouteHistoryCapturesFailover(t *testing.T) {
 	}
 }
 
-func TestWeightedNewSessionsAndAffinity(t *testing.T) {
+func TestWeightedRequestsAndAffinity(t *testing.T) {
 	g := testGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, r.Header.Get("ChatGPT-Account-Id"))
 	})
@@ -408,11 +408,14 @@ func TestWeightedNewSessionsAndAffinity(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		id := request(i)
 		counts[id]++
-		if i%3 == 0 && request(i) != id {
-			t.Fatal("已有会话换号")
+		if i%3 == 0 {
+			counts[id]++
+			if request(i) != id {
+				t.Fatal("已有会话换号")
+			}
 		}
 	}
-	if counts["alpha"] != 10 || counts["beta"] != 30 {
+	if counts["alpha"] < 13 || counts["alpha"] > 14 || counts["beta"]+counts["alpha"] != 54 {
 		t.Fatal(counts)
 	}
 	g.backoff("beta", time.Minute)

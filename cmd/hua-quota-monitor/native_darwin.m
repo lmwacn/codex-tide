@@ -2,9 +2,11 @@
 #include <stdlib.h>
 #include "native.h"
 #include "panel.h"
+#import "route_status.h"
 #include "_cgo_export.h"
 
 static NSStatusItem *statusItem;
+static TideRouteStatus *routeStatus;
 static QuotaPanelController *panel;
 static NSString *const DesktopBundle = @"com.openai.codex";
 static NSString *const BalancePreference = @"huaQuotaShowMenubarBalance";
@@ -72,7 +74,9 @@ void run_menu(const void *icon_data, size_t icon_size, const void *app_icon_data
         statusItem.button.imagePosition = NSImageLeft;
         statusItem.button.title = @"…";
         panel = [[QuotaPanelController alloc] initWithButton:statusItem.button];
+        routeStatus = [[TideRouteStatus alloc] initWithButton:statusItem.button];
         [app run];
+        [routeStatus release];
         [panel release];
     }
 }
@@ -82,7 +86,7 @@ void update_menu(const char *json) {
         NSData *data = [NSData dataWithBytes:json length:strlen(json)];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-            statusItem.button.title = model[@"title"] ?: @"—";
+            [routeStatus updateTitle:model[@"title"] ?: @"—" routes:model[@"panel"][@"routes"]];
             [panel updateModel:model];
         });
     }

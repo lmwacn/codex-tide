@@ -42,7 +42,7 @@ func (m automaticMask) Replace(text string) string {
 
 type privacyScan func(string) (string, error)
 
-func prepareModelRequest(raw []byte, words textMask, session string, detectors ...privacyScan) ([]byte, string, bool, error) {
+func prepareModelRequest(raw []byte, words textMask, session string, trace *routeEntry, detectors ...privacyScan) ([]byte, string, bool, error) {
 	var doc map[string]any
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
@@ -59,6 +59,9 @@ func prepareModelRequest(raw []byte, words textMask, session string, detectors .
 	}
 	if _, ok := doc["prompt_cache_key"]; ok {
 		doc["prompt_cache_key"] = session
+	}
+	if trace != nil {
+		trace.userTurn = newUserTurn(doc["input"])
 	}
 	doc["store"] = false
 	bound := false

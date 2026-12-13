@@ -44,7 +44,7 @@ func TestPortableSummaryRoundTrip(t *testing.T) {
 		if !hasPortableSummary(next) || !bytes.Contains(out, []byte("已完成第一步")) || !bytes.Contains(out, []byte("[REDACTED]")) || !bytes.Contains(out, []byte("继续")) {
 			t.Fatal("用户信息或摘要丢失")
 		}
-		if _, _, bound, err := prepareModelRequest(next, nil, "session"); err != nil || bound {
+		if _, _, bound, err := prepareModelRequest(next, nil, "session", nil); err != nil || bound {
 			t.Fatal("普通摘要不应依赖原账号", err)
 		}
 	}

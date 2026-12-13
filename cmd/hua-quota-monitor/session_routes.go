@@ -14,13 +14,18 @@ import (
 )
 
 const sessionLimit = 4096
-const sessionLifetime = 24 * time.Hour
 
-// session 已在准备请求时散列。磁盘只记账号摘要、最近使用时间和是否需重放明文历史。
+// 与喜鹊 stickKeep 一致：会话绑定在最后一次成功回答后保留 30 天。
+// 这样重启或更新不会把仍有供应商缓存的会话重新分配给其他账号。
+const sessionLifetime = 30 * 24 * time.Hour
+
+// session 已在准备请求时散列。磁盘只记账号摘要、最近使用时间、重放与缓存标记。
 type gatewayRoute struct {
-	Account string    `json:"account"`
-	Seen    time.Time `json:"seen"`
-	Replay  bool      `json:"replay,omitempty"`
+	CacheKnown bool      `json:"cache_known,omitempty"`
+	Warm       bool      `json:"warm,omitempty"`
+	Account    string    `json:"account"`
+	Seen       time.Time `json:"seen"`
+	Replay     bool      `json:"replay,omitempty"`
 }
 
 func (g *modelGateway) accountHash(id string) string {
@@ -66,7 +71,7 @@ func (g *modelGateway) previousRoute(session string) gatewayRoute {
 	return route
 }
 
-func (g *modelGateway) rememberSession(session, id string, replay bool) error {
+func (g *modelGateway) rememberSession(session, id string, replay bool, usage *tokenStats) error {
 	g.persistMu.Lock()
 	defer g.persistMu.Unlock()
 	now := time.Now()
@@ -84,7 +89,8 @@ func (g *modelGateway) rememberSession(session, id string, replay bool) error {
 	if _, ok := g.sessions[session]; !ok && len(g.sessions) >= sessionLimit {
 		delete(g.sessions, oldest)
 	}
-	g.sessions[session] = gatewayRoute{Account: g.accountHash(id), Seen: now, Replay: replay}
+	// ChatGPT 未上报缓存写入时，按输入长度估算。只记录阈值判断，不保存请求内容。
+	g.sessions[session] = gatewayRoute{Account: g.accountHash(id), Seen: now, Replay: replay, CacheKnown: usage != nil, Warm: usage != nil && usage.Input >= 1024}
 	if g.sessionFile == "" {
 		g.mu.Unlock()
 		return nil

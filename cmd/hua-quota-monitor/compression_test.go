@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,7 +132,7 @@ func TestPortQueueResume(t *testing.T) {
 }
 
 func TestSmartCompressionUsesLocalOnRefusal(t *testing.T) {
-	for _, code := range []int{403, 413, 429, 503, 200} {
+	for _, code := range []int{400, 403, 422, 429, 502, 503, 200} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			var calls atomic.Int32
 			g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) {
@@ -183,20 +184,20 @@ func TestSummaryCooldown(t *testing.T) {
 		w.WriteHeader(503)
 	})
 	g.compression = func() (string, string) { return "smart", "" }
-	call := func(session, model string, want int32) {
+	call := func(session, model string, want int32, code int) {
 		t.Helper()
 		w := nativeCall(g, "POST", "/responses", strings.NewReader(strings.Replace(compactTurn, "normal", model, 1)), func(r *http.Request) { r.Header.Set("Session-Id", session) })
-		if w.Code != 200 || !strings.Contains(w.Body.String(), tideSummaryMark) || calls.Load() != want {
-			t.Fatalf("本地摘录 HTTP %d，模型请求 %d，预期 %d", w.Code, calls.Load(), want)
+		if w.Code != code || calls.Load() != want {
+			t.Fatalf("摘要回退结果不符，HTTP %d，模型请求 %d，预期 %d", w.Code, calls.Load(), want)
 		}
 	}
 	for i := int32(1); i <= 3; i++ {
-		call("a", "x", i)
+		call("a", "x", i, http.StatusOK)
 	}
-	call("a", "x", 3)
-	call("b", "x", 4)
-	call("a", "y", 5)
-	call("a", "x", 5)
+	call("a", "x", 3, http.StatusBadRequest)
+	call("b", "x", 4, http.StatusOK)
+	call("a", "y", 5, http.StatusOK)
+	call("a", "x", 5, http.StatusBadRequest)
 }
 
 func TestSummaryGuardReset(t *testing.T) {
@@ -221,5 +222,139 @@ func TestSummaryGuardReset(t *testing.T) {
 	f.failed("a", 502)
 	if f.held("a") {
 		t.Fatal("暂停过期后应重新计数")
+	}
+}
+
+func TestPlainSummaryRetry(t *testing.T) {
+	for _, code := range []int{200, 400, 404, 405, 413, 422, 501, 502} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			var calls atomic.Int32
+			g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("ChatGPT-Account-Id") != "alpha" {
+					t.Error("重试换了账号")
+				}
+				if calls.Add(1) == 1 {
+					w.WriteHeader(code)
+					if code == 200 {
+						fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_x","status":"completed","usage":{"input_tokens":23,"output_tokens":0},"output":[]}}`+"\n\n")
+					} else {
+						fmt.Fprint(w, `{"error":{"message":"Unsupported input item: agent_message"}}`)
+					}
+					return
+				}
+				raw, err := io.ReadAll(r.Body)
+				if err != nil || !bytes.Contains(raw, []byte("[REDACTED]")) || !bytes.Contains(raw, []byte("当前任务")) || r.Header.Get("Session_id") != "" {
+					t.Error("重试丢失可见文字、未脱敏或重复关联原会话")
+				}
+				for _, k := range []string{"内部项目", "工具原文", "代理私信", "隐藏内容", "自定义数据", "prompt_cache_key", "input_image"} {
+					if bytes.Contains(raw, []byte(k)) {
+						t.Errorf("重试输入不应包含 %s", k)
+					}
+				}
+				fmt.Fprint(w, strings.Replace(summaryStream, `"id":"resp_transfer"`, `"id":"resp_transfer","usage":{"input_tokens":7,"output_tokens":4}`, 1))
+			})
+			var final routeEntry
+			g.publish = func(row routeEntry) { final = row }
+			body := `{"model":"normal","stream":true,"prompt_cache_key":"cache","metadata":{"foo":"自定义数据"},"input":[{"role":"user","content":[{"type":"input_text","text":"当前任务 内部项目"}]},{"type":"function_call_output","output":"工具原文"},{"role":"assistant","content":"代理私信","recipient":"subagent"},{"type":"reasoning","text":"隐藏内容"},{"type":"compaction_trigger"}]}`
+			w := nativeCall(g, "POST", "/responses", strings.NewReader(body), nil)
+			var ev responseEvents
+			ev.feed(w.Body.Bytes())
+			seals := sealedOutputs(ev.response)
+			if w.Code != 200 || calls.Load() != 2 || len(seals) != 1 {
+				t.Fatal(w.Code, calls.Load(), len(seals), w.Body.String())
+			}
+			msg, err := decodeHandoff(seals[0])
+			if err != nil || !bytes.Contains(msg, []byte("已经验收")) {
+				t.Fatal("未采用重试结果", err)
+			}
+			if code == 200 && (final.Tokens == nil || final.Tokens.Input != 30 || final.Tokens.Output != 4 || final.Tokens.Samples != 2) {
+				t.Fatal("空摘要与重试用量没有合并", final.Tokens)
+			}
+		})
+	}
+}
+
+func TestPlainSummaryRetryOnce(t *testing.T) {
+	var calls atomic.Int32
+	g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(413)
+	})
+	w := nativeCall(g, "POST", "/responses", strings.NewReader(compactTurn), nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), tideSummaryMark) || calls.Load() != 2 {
+		t.Fatal("重试次数或本地回退错误", w.Code, calls.Load())
+	}
+}
+
+func TestCompressionContextBudget(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		g := newNativeGateway(t, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		g.client.Transport = nativeTransport(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			if !ok || time.Until(deadline) < 4*time.Minute-time.Second || time.Until(deadline) > 4*time.Minute {
+				t.Error("应由上游请求承担四分钟预算")
+			}
+			if stop {
+				cancel()
+				return nil, context.Canceled
+			}
+			return nil, context.DeadlineExceeded
+		})
+		w := nativeCall(g, "POST", "/responses", strings.NewReader(compactTurn), func(r *http.Request) { *r = *r.WithContext(ctx) })
+		cancel()
+		if strings.Contains(w.Body.String(), tideSummaryMark) == stop {
+			t.Fatalf("用户取消 %v 时本地回退错误", stop)
+		}
+	}
+	// 真正过期的上游上下文不能影响仍然连接的客户端。
+	g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) { t.Error("过期请求仍访问上游") })
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "http://localhost/native/v1/responses", nil)
+	upstream, cancel := context.WithDeadline(r.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	body, _, _ := withoutCompactTrigger([]byte(compactTurn))
+	g.attempt(upstream, w, r, body, "a", g.accounts()[0], false, &routeEntry{}, nil, true, false)
+	if !strings.Contains(w.Body.String(), tideSummaryMark) {
+		t.Fatal("预算到期后没有本地摘录")
+	}
+}
+
+func TestPlainSummaryVisibleFields(t *testing.T) {
+	body := []byte(`{"model":"test","previous_response_id":"private-response","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"private-id"},{"type":"input_image","image_url":"private-url"},{"type":"input_text","text":"public"}]},{"type":"message","role":"assistant","channel":"analysis","content":"private-analysis"},{"type":"message","role":"developer","content":"private-dev"},{"type":"item_reference","id":"private-item"},{"type":"compaction","encrypted_content":"private-seal"}]}`)
+	plain := plainSummaryRequest(body)
+	if !bytes.Contains(plain, []byte("public")) || bytes.Contains(plain, []byte("private-")) {
+		t.Fatal("重试错误地包含了私有数据或丢失公开消息")
+	}
+	if plainSummaryRequest([]byte(`{"model":"test","input":[{"type":"item_reference","id":"private-item"}]}`)) != nil {
+		t.Fatal("仅有私有引用的请求不应该重试")
+	}
+}
+
+func TestPlainSummaryRetryCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		reset  bool
+		wait   int
+	}{{401, false, 60}, {429, false, 179}, {429, true, 320}} {
+		t.Run(fmt.Sprint(tc.status, "/", tc.wait), func(t *testing.T) {
+			var calls atomic.Int32
+			g := newNativeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(405)
+					return
+				}
+				w.Header().Set("Retry-After", "179")
+				w.WriteHeader(tc.status)
+				if tc.reset {
+					fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","resets_at":%d}}`, time.Now().Unix()+320)
+				}
+			})
+			w := nativeCall(g, "POST", "/responses", strings.NewReader(compactTurn), nil)
+			delta := time.Until(g.cooldown["alpha"]) - time.Duration(tc.wait)*time.Second
+			if calls.Load() != 2 || w.Code != 200 || !strings.Contains(w.Body.String(), tideSummaryMark) || delta < -2*time.Second || delta > time.Second || !g.cooldown["beta"].IsZero() {
+				t.Fatal("重试冷却或本地回退错误", w.Code, calls.Load(), delta)
+			}
+		})
 	}
 }

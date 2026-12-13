@@ -430,7 +430,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     return [NSString stringWithFormat:@"%@ %@ %@",caption,value,reset ?: @""];
 }
 
-@interface QuotaPanelController () <NSPopoverDelegate, NSSearchFieldDelegate> {
+@interface QuotaPanelController () <NSPopoverDelegate, NSSearchFieldDelegate, NSWindowDelegate> {
     NSStatusBarButton *_button;
     NSPopover *_popover;
     NSDictionary *_model;
@@ -440,7 +440,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     BOOL _trackingMenu;
     NSInteger _page;
     NSUInteger _expandedRoute;
-    BOOL _allRoutes;
+    NSWindow *_historyWindow;
+    NSScrollView *_historyScroll;
     NSSearchField *_search;
     CGFloat _slideFrom;
     NSTimeInterval _slideStart;
@@ -449,6 +450,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     NSPopover *_switchPopover;
 }
 - (NSView *)makeContent;
+- (void)refreshHistory;
 @end
 
 @implementation QuotaPanelController
@@ -470,6 +472,9 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     _popover.delegate = nil;
     [_popover close];
     [_popover release];
+    _historyWindow.delegate = nil;
+    [_historyWindow close];
+    [_historyWindow release];
 
     _search.delegate = nil;
     [_search release];
@@ -486,7 +491,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     BOOL (^changed)(NSString *) = ^BOOL(NSString *key) {
         return old[key] != next[key] && ![old[key] isEqual:next[key]];
     };
-    BOOL routesChanged = changed(@"routes") || changed(@"stats") || changed(@"available") ||
+    BOOL historyChanged = changed(@"routes");
+    BOOL routesChanged = historyChanged || changed(@"active") || changed(@"stats") || changed(@"available") ||
         changed(@"participating") || changed(@"weighted") || changed(@"round_robin");
     BOOL quotaChanged = changed(@"weighted") || changed(@"gateway_running") || changed(@"accounts") || changed(@"updated") || changed(@"account_busy") || changed(@"has_error") || changed(@"additions") || changed(@"switch_message");
     BOOL settingsChanged = changed(@"settings") || changed(@"preferences") || changed(@"installing") ||
@@ -501,6 +507,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         [_model release];
         _model = [model retain];
     }
+    if (historyChanged && _historyWindow.visible) [self refreshHistory];
     if (_switchTarget) {
         BOOL available = NO;
         for (NSDictionary *account in self.accounts) {
@@ -562,8 +569,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
             return nil;
         }
         if (event.keyCode == 53 && event.window == panelWindow) {
-            if (_allRoutes) [self toggleHistory:nil];
-            else [_popover close];
+            [_popover close];
             return nil;
         }
     } else if (event.window != panelWindow && event.window != _button.window && event.window != _switchPopover.contentViewController.view.window) {
@@ -599,8 +605,6 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     _slideStart = 0;
     _page = 0;
     _search.stringValue = @"";
-    _expandedRoute = 0;
-    _allRoutes = NO;
     [self cancelSwitch:nil];
 }
 
@@ -618,10 +622,40 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 }
 
 - (void)showRoutes {
-    _page = 1;
-    _allRoutes = YES;
-    _slideStart = 0;
-    [self showPanel];
+    [_popover close];
+    if (!_historyWindow) {
+        _historyWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,540,520)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
+                      NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+        _historyWindow.releasedWhenClosed = NO;
+        _historyWindow.title = @"Tide · 全部请求";
+        _historyWindow.contentMinSize = NSMakeSize(390,240);
+        _historyWindow.backgroundColor = NSColor.whiteColor;
+        _historyWindow.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        _historyScroll = panel_scroll(panel_view(NSZeroRect),520);
+        _historyScroll.frame = NSInsetRect(_historyWindow.contentView.bounds,12,8);
+        _historyScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _historyScroll.hasVerticalScroller = YES;
+        [_historyWindow.contentView addSubview:_historyScroll];
+        [_historyWindow center];
+        _historyWindow.delegate = self;
+    }
+    if (_historyWindow.miniaturized) [_historyWindow deminiaturize:nil];
+    [self refreshHistory];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_historyWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)windowDidResize:(NSNotification *)note {
+    if (note.object == _historyWindow && !_historyWindow.inLiveResize) [self refreshHistory];
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)note {
+    [self refreshHistory];
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)note {
+    [self refreshHistory];
 }
 
 - (void)showPanel {
@@ -657,15 +691,9 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 }
 
 - (void)navigateTo:(NSInteger)page {
-    if (page == 1 && _allRoutes) {
-        [self toggleHistory:nil];
-        return;
-    }
     if (page < 0 || page > 2 || page == _page) return;
     [self cancelSwitch:nil];
-    if (!_allRoutes) _offsets[_page] = _scroll.contentView.bounds.origin.y;
-    _allRoutes = NO;
-    _expandedRoute = 0;
+    _offsets[_page] = _scroll.contentView.bounds.origin.y;
     _slideFrom = slide_position(_slideFrom, _page, _slideStart);
     _slideStart = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0 : NSProcessInfo.processInfo.systemUptime;
     _page = page;
@@ -948,7 +976,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     BOOL busy = [panel[@"takeover"][@"busy"] boolValue];
     NSString *hint = @"由 Codex 原生压缩，加密摘要可能只能由原账号续接。";
     if (!native) {
-        NSString *summary = local ? @"在本机摘录，不调用模型压缩。" : @"自动生成摘要，会消耗模型额度。失败时改用本地摘录。";
+        NSString *summary = local ? @"在本机摘录，不调用模型压缩。" : @"自动摘要消耗额度，必要时重试一次，失败后尝试本地摘录。";
         hint = [summary stringByAppendingString:@"续接时摘录可能发给参与账号。"];
     }
     NSMutableArray *entries = [NSMutableArray arrayWithObjects:
@@ -1006,22 +1034,11 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 - (void)toggleRoute:(NSButton *)sender {
     NSUInteger requestID = sender.identifier.integerValue;
     _expandedRoute = _expandedRoute == requestID ? 0 : requestID;
-    [self rebuild];
+    [self refreshHistory];
 }
 
-- (void)toggleHistory:(NSButton *)sender {
-    if (!_allRoutes) _offsets[1] = _scroll.contentView.bounds.origin.y;
-    _allRoutes = !_allRoutes;
-    _expandedRoute = 0;
-    [self rebuildAtOffset:_allRoutes ? 0 : _offsets[1]];
-    if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
-        _scroll.wantsLayer = YES;
-        CATransition *transition = [CATransition animation];
-        transition.type = kCATransitionPush;
-        transition.subtype = _allRoutes ? kCATransitionFromRight : kCATransitionFromLeft;
-        transition.duration = PageTransitionDuration;
-        [_scroll.layer addAnimation:transition forKey:@"history"];
-    }
+- (void)openHistory:(NSButton *)sender {
+    [self showRoutes];
 }
 
 static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL active) {
@@ -1071,7 +1088,6 @@ static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL ac
 }
 
 - (NSView *)makeRoutes {
-    if (_allRoutes) return [self requestHistory];
     CGFloat width = PanelWidth-2*PanelInset;
     QuotaPanelView *document = panel_view(NSMakeRect(0,0,width,0));
     NSDictionary *panel = _model[@"panel"];
@@ -1101,6 +1117,7 @@ static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL ac
     strategy.accessibilityLabel = @"新会话分配策略";
     [gateway addSubview:strategy];
     NSString *summary = [NSString stringWithFormat:@"参与账号 %ld    可用账号 %ld",(long)[panel[@"participating"] integerValue],(long)[panel[@"available"] integerValue]];
+    if ([panel[@"active"] length]) summary = [summary stringByAppendingFormat:@"    当前登录 %@",panel[@"active"]];
     if (running && ![panel[@"participating"] integerValue]) summary = @"请到「账号」页勾选参与路由的账号";
     if (!running) summary = @"开启网关后可在「账号」页选择参与账号";
     label(gateway,panel[@"gateway_error"] ?: summary,NSMakeRect(12,100,width-24,18),[NSFont systemFontOfSize:12],
@@ -1181,8 +1198,10 @@ static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL ac
     }
     NSString *heading = active ? [NSString stringWithFormat:@"实时转发 · %lu 个处理中",(unsigned long)active] : @"实时转发";
     label(document,heading,NSMakeRect(6,y+4,width-80,17),[NSFont boldSystemFontOfSize:12],NSColor.labelColor);
-    NSButton *all = button(document,@"全部 ›",NSMakeRect(width-59,y,57,23),self,@selector(toggleHistory:));
-    all.accessibilityLabel = @"查看全部请求";
+    NSButton *all = button(document,@"全部",NSMakeRect(width-59,y,57,23),self,@selector(openHistory:));
+    all.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right.square" accessibilityDescription:nil];
+    all.imagePosition = NSImageRight;
+    all.accessibilityLabel = @"在新窗口查看全部请求";
     all.bordered = NO;
     all.contentTintColor = NSColor.controlAccentColor;
     y += 28;
@@ -1214,13 +1233,27 @@ static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL ac
     return [self pageWithDocument:document height:y+62];
 }
 
-- (NSView *)requestHistory {
-    CGFloat width = PanelWidth-2*PanelInset;
+- (void)refreshHistory {
+    NSScrollView *scroll = _historyScroll;
+    CGFloat width = NSWidth(scroll.contentView.bounds)-12;
+    CGFloat offset = MAX(0,NSMinY(scroll.contentView.bounds));
+    // 阅读旧记录时按请求编号锚定，新增请求或状态更新不会把当前行挤走。
+    NSUInteger anchor = 0;
+    CGFloat delta = 0;
+    if (offset > 0) {
+        for (NSView *row in [scroll.documentView subviews]) {
+            if (![row isKindOfClass:NSButton.class] || NSMinY(row.frame) > offset) continue;
+            anchor = row.identifier.integerValue;
+            delta = offset - NSMinY(row.frame);
+        }
+    }
     QuotaPanelView *document = panel_view(NSMakeRect(0,0,width,0));
     NSArray *rows = _model[@"panel"][@"routes"] ?: @[];
+    _historyWindow.subtitle = [NSString stringWithFormat:@"最近 %lu 条请求",(unsigned long)rows.count];
     NSString *speedHint = @"非推理输出 Token 数除以首末输出间隔";
     CGFloat y = 0;
     for (NSDictionary *route in rows) {
+        if (anchor && anchor == [route[@"id"] unsignedIntegerValue]) offset = y + delta;
         BOOL expanded = _expandedRoute == [route[@"id"] unsignedIntegerValue];
         NSInteger code = [route[@"code"] integerValue];
         BOOL pending = [route[@"status"] isEqual:@"处理中"];
@@ -1277,20 +1310,11 @@ static void forwardingLine(NSView *parent, NSRect frame, NSColor *color, BOOL ac
         label(document,@"暂无网关请求",NSMakeRect(6,y+8,width-12,19),[NSFont systemFontOfSize:12],NSColor.secondaryLabelColor);
         y += 40;
     }
-    CGFloat header = 34;
-    CGFloat height = AccountsHeightLimit-header;
-    QuotaPanelView *content = popover_surface(NSMakeRect(0,0,PanelWidth,AccountsTop+AccountsHeightLimit+35));
-    [self addNavigationTo:content];
-    [self addFooterTo:content y:AccountsTop+AccountsHeightLimit];
-    NSButton *back = button(content,@"‹ 返回",NSMakeRect(PanelInset,AccountsTop,59,26),self,@selector(toggleHistory:));
-    back.bordered = NO;
-    back.contentTintColor = NSColor.controlAccentColor;
-    label(content,@"全部请求",NSMakeRect(100,AccountsTop+4,PanelWidth-200,19),[NSFont boldSystemFontOfSize:13],NSColor.labelColor).alignment = NSTextAlignmentCenter;
+    CGFloat height = NSHeight(scroll.contentView.bounds);
     [document setFrameSize:NSMakeSize(width,MAX(y,height))];
-    _scroll = panel_scroll(document,height);
-    [_scroll setFrameOrigin:NSMakePoint(PanelInset,AccountsTop+header)];
-    [content addSubview:_scroll];
-    return content;
+    scroll.documentView = document;
+    [scroll.contentView scrollToPoint:NSMakePoint(0,MIN(offset,MAX(0,y-height)))];
+    [scroll reflectScrolledClipView:scroll.contentView];
 }
 
 - (NSView *)pageWithDocument:(NSView *)document height:(CGFloat)y {

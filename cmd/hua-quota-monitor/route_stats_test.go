@@ -95,7 +95,7 @@ func TestPanelRoutingModeAndAccountSelection(t *testing.T) {
 }
 
 func TestInvalidGatewayConfigIsPreserved(t *testing.T) {
-	for _, raw := range []string{"null", `{"enabled":true,"accounts":123}`} {
+	for _, raw := range []string{"null", `{"weighted":true,"round_robin":true}`, `{"enabled":true,"accounts":123}`} {
 		c := menuController{store: accountStore{root: t.TempDir()}}
 		path := c.gatewayFile("gateway.json")
 		if err := writePrivate(path, []byte(raw)); err != nil {
