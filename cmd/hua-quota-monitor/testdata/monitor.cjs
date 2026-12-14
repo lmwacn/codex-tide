@@ -15,14 +15,22 @@ function run() {
     check(window.sent.length===before+1 && window.sent.at(-1)===expected,"操作错误 "+expected);
   };
   const account = {name:"a",label:"甲",five_hour:{label:"5 小时",remaining:"35%"},weekly:{label:"周额度",remaining:"90%"}};
-  const panel = {source:"local",magpie_available:true,
-    accounts:[{...account,actions:[{title:"使用重置卡",action:"reset-use:a"}]}],
+  const panel = {source:"local",
+    accounts:[{...account,actions:[{title:"切换登录",action:"activate:a"},{title:"使用重置卡",action:"reset-use:a"}]}],
+    switch_message:"Codex 重连，保留当前窗口。",
     reset:{enabled:false,mode:"expiry",minutes:120,threshold:10},settings:[{title:"同步本地项目",action:"sync"}]};
   const widget={style:"ring",hidden:false,locked:false,appearance:"readable"};
   const update=()=>window.tideReceive({panel,widget});
   update();
   check($(".grip") && $(".meters").textContent.includes("35%") && $(".meters").textContent.includes("90%"),"账号或额度展示不完整");
+  const swap=$(".login");
+  check(swap.textContent.includes("切换登录"),"切换登录应为单独按钮");
+  const before=window.sent.length;
+  swap.click();
+  check(window.sent.length===before && $("#popup").textContent.includes("确认切换") && $("#popup").textContent.includes("Codex 重连"),"应弹出切换确认框");
+  click($("#popup .primary"),"activate-confirmed:a");
   $(".more").click();
+  check(!$("#popup").textContent.includes("切换"),"切换登录不应留在菜单");
   click($("#popup button:last-child"),"reset-use:a");
   panel.additions=[{title:"导入账号",action:"import"}];
   panel.accounts.push({name:"b",label:"乙",actions:[{title:"置顶",action:"select:b"}]});
@@ -61,41 +69,26 @@ function run() {
   panel.reset.blocked="等待恢复";
   update();
   check(control("reset-enable").disabled && !control("reset-force") && !!control("reset-history") && $(".error").textContent==="等待恢复","未阻止无效启用");
-  click(control("source:magpie"),"source:magpie");
-  panel.source="magpie";
   delete panel.reset.blocked;
-  panel.additions=[{title:"添加到喜鹊…",action:"magpie-add"},{title:"打开喜鹊",action:"open-magpie"}];
-  panel.accounts.push({name:"c",label:"甲",magpie:true,cached:true,note:"工作区 A",
+  panel.accounts.push({name:"c",label:"甲",cached:true,note:"工作区 A",
     actions:[{title:"编辑备注",action:"note:c"},{title:"清除备注",action:"clear-note:c"}]},
     {name:"d",label:"丁"},{name:"e",label:"戊"});
   update();
-  check(!control("reset-enable").disabled && control("source:local").getAttribute("aria-checked")==="true","开启同步仍需保留本地重置设置");
   $("#back").click();
-  check($(".grip") && !$("#source").hidden && document.querySelectorAll(".account").length===5,"应合并展示并保留拖动");
+  check($(".grip") && document.querySelectorAll(".account").length===5,"应保留拖动并展示全部账号");
   const search=$("#search");
   search.value="工作区";
   search.oninput();
-  check(document.querySelectorAll(".account").length===1 && $(".account").textContent.includes("喜鹊 · 缓存 · 工作区 A"),"同名账号应可通过备注区分");
+  check(document.querySelectorAll(".account").length===1 && $(".account").textContent.includes("缓存 · 工作区 A"),"同名账号应可通过备注区分");
   $(".more").click();
   click($("#popup button"),"note:c");
   $(".more").click();
   click($("#popup button:last-child"),"clear-note:c");
   search.value="";
   search.oninput();
-  $("#primary").click();
-  click($("#popup button"),"magpie-add");
-  $("#primary").click();
-  click($("#popup button:last-child"),"open-magpie");
-  panel.source_error="喜鹊不可用";
-  panel.magpie_available=false;
+  panel.source_error="账号暂时不可用";
   update();
-  check($(".error").textContent==="喜鹊不可用","来源错误未显示");
-  click($("#settings"),"inspect-settings");
-  check(!control("source:local").disabled,"喜鹊不可用时应允许关闭同步");
-  click(control("source:local"),"source:local");
-  panel.source="local";
-  update();
-  check(control("source:magpie").disabled,"未安装喜鹊时不应开启同步");
+  check($(".error").textContent==="账号暂时不可用","来源错误未显示");
 }
 
 const dir = fs.mkdtempSync(path.join(tmpdir(),"tide-winui-"));

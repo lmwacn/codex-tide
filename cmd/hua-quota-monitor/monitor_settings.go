@@ -14,7 +14,6 @@ type monitorSettings struct {
 	Notes  map[string]string `json:"notes,omitempty"`
 	Source string            `json:"source"`
 	Order  []string          `json:"display_order,omitempty"`
-	Pin    string            `json:"magpie_pin,omitempty"`
 	Reset  resetSettings     `json:"reset"`
 }
 
@@ -34,16 +33,29 @@ func (c *menuController) loadMonitor() {
 		return
 	}
 	var next monitorSettings
-	if err != nil || json.Unmarshal(data, &next) != nil || next.validate() != nil {
+	if err != nil || json.Unmarshal(data, &next) != nil {
+		c.monitor = monitorSettings{}
+		c.monitorErr = errors.New("监控设置无效，已暂停查询。请修复或移走 " + filepath.Join(c.store.root, "monitor.json") + " 后重新启动 Tide")
+		return
+	}
+	// 旧版可以把喜鹊当作账号来源。该来源已移除，改回本地账号并写回配置。
+	migrated := next.Source == "magpie"
+	if migrated {
+		next.Source = "local"
+	}
+	if next.validate() != nil {
 		c.monitor = monitorSettings{}
 		c.monitorErr = errors.New("监控设置无效，已暂停查询。请修复或移走 " + filepath.Join(c.store.root, "monitor.json") + " 后重新启动 Tide")
 		return
 	}
 	c.monitor = next
+	if migrated {
+		_ = c.saveMonitorLocked(next)
+	}
 }
 
 func (s monitorSettings) validate() error {
-	if s.Source != "local" && s.Source != "magpie" {
+	if s.Source != "local" {
 		return errors.New("监控来源与用卡设置不兼容")
 	}
 	return s.Reset.validate()
@@ -68,21 +80,14 @@ func (c *menuController) saveMonitorLocked(next monitorSettings) error {
 
 func (c *menuController) monitorActions(item profile, main string, result quotaResult) []menuEntry {
 	var notes []menuEntry
-	if !item.Active && item.Err == nil && (item.SwitchUser != "" || (!item.Magpie && !errors.Is(result.Err, errLoginExpired))) {
-		notes = append(notes, action("切换登录…", "switch-login:"+item.Name))
+	if !item.Active && item.Err == nil && item.Path != "" && !errors.Is(result.Err, errLoginExpired) {
+		notes = append(notes, action("切换登录", "activate:"+item.Name))
 	}
 	if item.identity() != "" {
 		notes = append(notes, action("设置备注…", "note:"+item.Name))
 		if c.monitor.note(item) != "" {
 			notes = append(notes, action("清除备注", "clear-note:"+item.Name))
 		}
-	}
-	if item.Magpie {
-		actions := []menuEntry{action("打开喜鹊", "open-magpie")}
-		if item.Name != main {
-			actions = append(actions, action("设为顶栏主账号", "select:"+item.Name))
-		}
-		return append(notes, actions...)
 	}
 	actions := append(notes, accountActions(item, main)...)
 	if _, ok := resetCandidateFor(result, defaultResetPolicy(), true, time.Now()); ok {
@@ -92,28 +97,9 @@ func (c *menuController) monitorActions(item profile, main string, result quotaR
 }
 
 func (c *menuController) monitorAction(op, arg string) bool {
-	if op == "open-magpie" {
-		if err := openMagpie(); err != nil {
-			displayMessage("无法打开喜鹊", err.Error())
-		}
-		return true
-	}
 	c.mu.Lock()
-	magpie := c.monitor.Source == "magpie"
 	switch op {
-	case "magpie-add":
-		c.mu.Unlock()
-		return !magpie
-	case "source", "reorder", "select":
-	case "rename", "delete", "reveal", "reauthorize":
-		for _, p := range c.profiles {
-			if p.Name == arg && p.Magpie {
-				c.mu.Unlock()
-				return true
-			}
-		}
-		c.mu.Unlock()
-		return false
+	case "reorder", "select":
 	default:
 		c.mu.Unlock()
 		return false
@@ -122,8 +108,6 @@ func (c *menuController) monitorAction(op, arg string) bool {
 	c.mu.Unlock()
 	if err != nil {
 		displayMessage("设置未保存", err.Error())
-	} else if op == "source" {
-		c.refresh(true)
 	}
 	return true
 }
@@ -134,27 +118,12 @@ func (c *menuController) updateMonitorLocked(op, arg string) error {
 	}
 	next := c.monitor
 	switch op {
-	case "source":
-		if arg == next.Source {
-			return nil
-		}
-		if arg == "magpie" && !magpieInstalled() {
-			return errors.New("未检测到喜鹊，请先安装喜鹊")
-		}
-		next.Source = arg
-
 	case "select":
 		if !containsProfile(c.profiles, arg) {
 			return errors.New("未找到该账号")
 		}
-		next.Pin = arg
-		for _, p := range c.profiles {
-			if p.Name == arg && !p.Magpie {
-				if err := c.store.change(arg, "select", "", nil); err != nil {
-					return err
-				}
-				next.Pin = ""
-			}
+		if err := c.store.change(arg, "select", "", nil); err != nil {
+			return err
 		}
 	case "reorder":
 		var names []string
@@ -172,46 +141,15 @@ func (c *menuController) updateMonitorLocked(op, arg string) error {
 	default:
 		return errors.New("未知设置")
 	}
-	if err := c.saveMonitorLocked(next); err != nil {
-		return err
-	}
-	if op == "source" {
-		c.generation++
-		if next.Source == "local" {
-			var local []profile
-			for _, p := range c.profiles {
-				if !p.Magpie {
-					p.Linked = ""
-					p.SwitchUser = ""
-					local = append(local, p)
-				} else {
-					delete(c.results, p.Name)
-				}
-			}
-			c.profiles = local
+	if op == "reorder" {
+		if err := c.saveMonitorLocked(next); err != nil {
+			return err
 		}
-		c.refreshError = nil
-	} else if op == "select" {
+	} else {
 		for i := range c.profiles {
 			c.profiles[i].Selected = c.profiles[i].Name == arg
 		}
 	}
 	c.renderLocked()
 	return nil
-}
-
-// 趋势页复用同一次喜鹊查询，避免触发本地账号查询或额外授权。
-type quotaSnapshot func() ([]profile, map[string]quotaResult, bool)
-
-func (c *menuController) sharedQuota() ([]profile, map[string]quotaResult, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.monitor.Source != "magpie" {
-		return nil, nil, false
-	}
-	rows := make(map[string]quotaResult, len(c.results))
-	for name, r := range c.results {
-		rows[name] = r
-	}
-	return append([]profile(nil), c.profiles...), rows, true
 }

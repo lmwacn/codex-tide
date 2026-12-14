@@ -123,10 +123,6 @@ func (c *menuController) manualReset(name string) {
 		displayMessage("暂时无法使用重置卡", "请刷新并确认账号和重置卡可用。")
 		return
 	}
-	if err := magpieResetGuard(p); err != nil {
-		displayMessage("暂时无法使用重置卡", err.Error())
-		return
-	}
 	detail := "将使用 1 张重置卡，操作无法撤销。"
 	if !card.Expires.IsZero() {
 		detail = "将使用 1 张 " + card.Expires.Local().Format("2006-01-02 15:04") + " 到期的重置卡，操作无法撤销。"
@@ -142,7 +138,7 @@ func (c *menuController) manualReset(name string) {
 }
 
 func (c *menuController) resetReadyLocked(p profile, s resetSettings) bool {
-	if p.Magpie || c.monitor.Reset != s || c.monitorErr != nil || s.Blocked != "" || c.mutating || c.loginCancel != nil || p.ID == "" || p.Path == "" || p.Err != nil {
+	if c.monitor.Reset != s || c.monitorErr != nil || s.Blocked != "" || c.mutating || c.loginCancel != nil || p.ID == "" || p.Path == "" || p.Err != nil {
 		return false
 	}
 	for _, item := range c.profiles {
@@ -184,12 +180,10 @@ func (c *menuController) runReset(p profile, s resetSettings, card resetCandidat
 	c.resetting = true
 	c.renderLocked()
 	c.mu.Unlock()
-	var guardErr error
 	allowed := func() bool {
-		guardErr = magpieResetGuard(p)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return guardErr == nil && c.resetReadyLocked(p, s)
+		return c.resetReadyLocked(p, s)
 	}
 	before := func() {
 		if s.NotifyBefore {
@@ -204,7 +198,6 @@ func (c *menuController) runReset(p profile, s resetSettings, card resetCandidat
 	again := c.pendingAll
 	c.renderLocked()
 	c.mu.Unlock()
-	err = errors.Join(err, guardErr)
 	message := row.Message
 	if err != nil {
 		message = err.Error()

@@ -387,6 +387,8 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
     NSInteger _page;
     NSSearchField *_search;
     CGFloat _offsets[2];
+    NSString *_switchTarget;
+    NSPopover *_switchPopover;
 }
 - (NSView *)makeContent;
 @end
@@ -415,6 +417,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 }
 
 - (void)dealloc {
+    [self cancelSwitch:nil];
     [self stopOutsideMonitoring];
     [self setOrbVisible:NO];
     [_floatingPanel release];
@@ -448,6 +451,13 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         }
         [_model release];
         _model = [model retain];
+    }
+    if (_switchTarget) {
+        BOOL available = NO;
+        for (NSDictionary *account in self.accounts) {
+            if ([account[@"name"] isEqualToString:_switchTarget] && ![account[@"active"] boolValue] && ![account[@"auth_required"] boolValue]) available = YES;
+        }
+        if (!available || [_model[@"panel"][@"account_busy"] boolValue]) [self cancelSwitch:nil];
     }
     if (!changed || !_popover.shown || _trackingMenu) return;
     TideList *list = (TideList *)_scroll.documentView;
@@ -496,11 +506,15 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
         }
         TideList *list = (TideList *)_scroll.documentView;
         if ([list isKindOfClass:TideList.class] && list.dragging) return event;
+        if (event.keyCode == 53 && _switchTarget) {
+            [self cancelSwitch:nil];
+            return nil;
+        }
         if (event.keyCode == 53 && event.window == panelWindow) {
             [_popover close];
             return nil;
         }
-    } else if (event.window != panelWindow && event.window != _button.window && event.window != _floatingPanel) {
+    } else if (event.window != panelWindow && event.window != _button.window && event.window != _floatingPanel && event.window != _switchPopover.contentViewController.view.window) {
         [_popover close];
     }
     return event;
@@ -528,6 +542,7 @@ static NSString *quota_tile(NSView *parent, NSDictionary *window, NSRect frame, 
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
+    [self cancelSwitch:nil];
     [self stopOutsideMonitoring];
     _scroll = nil;
     _anchor = nil;
@@ -612,6 +627,7 @@ static char OrbFullScreenContext;
 }
 
 - (void)toggleSettings:(id)sender {
+    [self cancelSwitch:nil];
     NSInteger page = _page == 0 ? 1 : 0;
     _offsets[_page] = _scroll.contentView.bounds.origin.y;
     _page = page;
@@ -641,9 +657,6 @@ static char OrbFullScreenContext;
         [content addSubview:_search];
     } else if (self.accounts.count < 5) {
         _search.stringValue = @"";
-    }
-    if (!_page && [_model[@"panel"][@"source"] isEqual:@"magpie"]) {
-        label(content, @"喜鹊同步", NSMakeRect(217,12,72,17), [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor).alignment = NSTextAlignmentRight;
     }
     NSButton *reload = toolbar_button(content, @"arrow.clockwise", @"刷新所有账号", PanelWidth - (_page ? 39 : 68),
                                       self, @selector(refresh:));
@@ -805,24 +818,15 @@ static char OrbFullScreenContext;
         [other addObject:@{@"title":[@"登录时启动 · " stringByAppendingString:startup.length ? startup : @"检测中…"]}];
     }
     CGFloat y = 0;
-    BOOL magpie = [panel[@"source"] isEqual:@"magpie"];
-    BOOL available = [panel[@"magpie_available"] boolValue];
-    y = [self addSettingsGroup:@"账号" entries:@[
-        @{@"title":@"同步喜鹊账号", @"symbol":@"bird.fill", @"action":magpie ? @"source:local" : @"source:magpie",
-          @"checked":@(magpie), @"disabled":@(!available && !magpie)}
-    ] to:document y:y];
     NSString *sourceError = panel[@"source_error"];
-    if (sourceError.length || magpie || !available) {
-        NSString *hint = sourceError.length ? sourceError : (available
-            ? @"喜鹊额度快照与本地账号一起显示，备注仅保存在 Tide。刷新时可能同时查询喜鹊的其他服务额度。"
-            : @"未检测到喜鹊，本地账号可正常使用。");
-        NSTextField *note = [NSTextField wrappingLabelWithString:hint];
+    if (sourceError.length) {
+        NSTextField *note = [NSTextField wrappingLabelWithString:sourceError];
         note.font = [NSFont systemFontOfSize:11];
-        note.textColor = sourceError.length ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+        note.textColor = NSColor.systemRedColor;
         CGFloat height = ceil([note.cell cellSizeForBounds:NSMakeRect(0,0,width-14,CGFLOAT_MAX)].height);
-        note.frame = NSMakeRect(7,y-4,width-14,height);
+        note.frame = NSMakeRect(7,y,width-14,height);
         [document addSubview:note];
-        y += height + 6;
+        y += height + 10;
     }
     NSDictionary *reset = panel[@"reset"];
     if (reset) {
@@ -884,6 +888,97 @@ static char OrbFullScreenContext;
     [self showMenu:_model[@"panel"][@"additions"] from:sender belowButton:YES];
 }
 
+- (void)positionSwitchPopover {
+    if (!_switchTarget) return;
+    NSString *action = [@"activate:" stringByAppendingString:_switchTarget];
+    NSView *anchor = _popover.contentViewController.view;
+    NSButton *trigger = nil;
+    for (NSView *row in _scroll.documentView.subviews) {
+        if (![row.identifier isEqualToString:_switchTarget]) continue;
+        for (NSView *view in row.subviews) {
+            if ([view isKindOfClass:NSButton.class] && [view.identifier isEqualToString:action]) {
+                trigger = (NSButton *)view;
+                break;
+            }
+        }
+        break;
+    }
+    if (!anchor || !trigger.window || NSIsEmptyRect(trigger.visibleRect)) {
+        [self cancelSwitch:nil];
+        return;
+    }
+    NSRect rect = [trigger convertRect:trigger.visibleRect toView:anchor];
+    if (_switchPopover.shown) {
+        _switchPopover.positioningRect = rect;
+        return;
+    }
+    NSRect buttonOnScreen = [anchor.window convertRectToScreen:[anchor convertRect:rect toView:nil]];
+    NSRect screen = anchor.window.screen.visibleFrame;
+    CGFloat right = NSMaxX(screen) - NSMaxX(buttonOnScreen);
+    CGFloat left = NSMinX(buttonOnScreen) - NSMinX(screen);
+    CGFloat requiredWidth = _switchPopover.contentSize.width + 14;
+    NSRectEdge edge = right < requiredWidth && left > right ? NSRectEdgeMinX : NSRectEdgeMaxX;
+    [_switchPopover showRelativeToRect:rect ofView:anchor preferredEdge:edge];
+}
+
+- (void)switchListScrolled:(NSNotification *)note {
+    if (_scroll.window && note.object == _scroll.contentView) [self positionSwitchPopover];
+}
+
+- (void)requestSwitch:(NSButton *)sender {
+    NSString *target = [sender.identifier substringFromIndex:[@"activate:" length]];
+    BOOL same = [_switchTarget isEqualToString:target];
+    [self cancelSwitch:nil];
+    if (same) return;
+    _switchTarget = [target copy];
+    NSString *name = nil;
+    for (NSDictionary *account in self.accounts) {
+        if ([account[@"name"] isEqualToString:target]) { name = account[@"label"]; break; }
+    }
+    QuotaPanelView *content = popover_surface(NSMakeRect(0, 0, 212, 86));
+    label(content, [NSString stringWithFormat:@"切换到「%@」？", name], NSMakeRect(10, 8, 192, 21),
+          [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], NSColor.labelColor);
+    label(content, _model[@"panel"][@"switch_message"], NSMakeRect(12, 33, 188, 18),
+          [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor);
+    NSButton *cancel = button(content, @"取消", NSMakeRect(58, 53, 56, 24), self, @selector(cancelSwitch:));
+    QuotaPanelView *primary = panel_view(NSMakeRect(116, 55, 84, 20));
+    primary.fill = NSColor.controlAccentColor;
+    primary.cornerRadius = 5;
+    [content addSubview:primary];
+    NSButton *confirm = button(primary, @"确认切换", primary.bounds, self, @selector(confirmSwitch:));
+    cancel.controlSize = confirm.controlSize = NSControlSizeSmall;
+    confirm.bordered = NO;
+    confirm.contentTintColor = NSColor.whiteColor;
+    confirm.identifier = target;
+    _switchPopover = [[NSPopover alloc] init];
+    _switchPopover.appearance = content.appearance;
+    _switchPopover.behavior = NSPopoverBehaviorApplicationDefined;
+    _switchPopover.animates = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    _switchPopover.contentViewController = [[[NSViewController alloc] init] autorelease];
+    _switchPopover.contentViewController.view = content;
+    _switchPopover.contentSize = content.frame.size;
+    _scroll.contentView.postsBoundsChangedNotifications = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(switchListScrolled:)
+        name:NSViewBoundsDidChangeNotification object:nil];
+    [self positionSwitchPopover];
+}
+
+- (void)cancelSwitch:(NSButton *)sender {
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSViewBoundsDidChangeNotification object:nil];
+    [_switchTarget release];
+    _switchTarget = nil;
+    [_switchPopover close];
+    [_switchPopover release];
+    _switchPopover = nil;
+}
+
+- (void)confirmSwitch:(NSButton *)sender {
+    if (![_switchTarget isEqualToString:sender.identifier]) return;
+    NSString *action = [@"activate-confirmed:" stringByAppendingString:_switchTarget];
+    [self cancelSwitch:nil];
+    quotaMenuAction((char *)action.UTF8String);
+}
+
 - (void)performAccountAction:(NSButton *)sender {
     NSString *action = [[sender.identifier copy] autorelease];
     if (![action hasPrefix:@"select:"]) [_popover close];
@@ -900,7 +995,7 @@ static char OrbFullScreenContext;
     for (NSDictionary *entry in account[@"actions"]) {
         NSString *action = entry[@"action"];
         if (!action && !entry[@"children"]) continue;
-        if ([action hasPrefix:@"select:"]) continue;
+        if ([action hasPrefix:@"select:"] || [action hasPrefix:@"activate:"]) continue;
         if ([account[@"auth_required"] boolValue] && [action hasPrefix:@"reauthorize:"]) continue;
         [entries addObject:entry];
     }
@@ -928,6 +1023,10 @@ static char OrbFullScreenContext;
     CGFloat limit = MAX(0, NSHeight(_scroll.documentView.frame) - NSHeight(_scroll.contentView.bounds));
     [_scroll.contentView scrollToPoint:NSMakePoint(0, MIN(offset, limit))];
     [_scroll reflectScrolledClipView:_scroll.contentView];
+    if (_switchTarget) {
+        _scroll.contentView.postsBoundsChangedNotifications = YES;
+        [self positionSwitchPopover];
+    }
 }
 
 - (void)addDetails:(NSDictionary *)account toRow:(NSView *)row {
@@ -958,6 +1057,7 @@ static char OrbFullScreenContext;
 
 - (void)controlTextDidChange:(NSNotification *)notification {
     if (notification.object == _search && _page == 0) {
+        [self cancelSwitch:nil];
         [self filterAccounts:(TideList *)_scroll.documentView];
     }
 }
@@ -1000,7 +1100,6 @@ static char OrbFullScreenContext;
         BOOL needsAuth = [account[@"auth_required"] boolValue];
         BOOL resumeAuth = [account[@"resume_auth"] boolValue];
         NSMutableArray *meta = [NSMutableArray array];
-        if ([account[@"magpie"] boolValue]) [meta addObject:@"喜鹊"];
         if ([account[@"cached"] boolValue]) [meta addObject:@"缓存"];
         if (needsAuth) [meta addObject:@"需重新授权"];
         if ([account[@"note"] length]) [meta addObject:account[@"note"]];
@@ -1027,7 +1126,11 @@ static char OrbFullScreenContext;
         }
         CGFloat left = (draggable ? 26 : 12) + (active ? 20 : 0);
         CGFloat tileWidth = dual ? (width - 42) / 2 : width - 26;
-        CGFloat moreX = needsAuth || resumeAuth ? width - 108 : width - 36;
+        BOOL canSwitch = NO;
+        for (NSDictionary *entry in account[@"actions"]) {
+            if ([entry[@"action"] hasPrefix:@"activate:"]) canSwitch = YES;
+        }
+        CGFloat moreX = needsAuth || resumeAuth || canSwitch ? width - 108 : width - 36;
         CGFloat right = moreX - 3;
         CGFloat headingWidth = right - left - 21;
         NSFont *planFont = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
@@ -1072,9 +1175,11 @@ static char OrbFullScreenContext;
         for (NSDictionary *entry in account[@"actions"]) {
             NSString *action = entry[@"action"];
             BOOL pin = [action hasPrefix:@"select:"];
+            BOOL switching = [action hasPrefix:@"activate:"];
             BOOL reauthorize = (needsAuth || resumeAuth) && [action hasPrefix:@"reauthorize:"];
-            if (!pin && !reauthorize) continue;
-            NSString *title = pin ? @"置顶" : (resumeAuth ? @"继续授权" : @"重新授权");
+            if (!pin && !reauthorize && (resumeAuth || !switching)) continue;
+            NSString *title = pin ? @"置顶" : @"切换登录";
+            if (reauthorize) title = resumeAuth ? @"继续授权" : @"重新授权";
             NSButton *control;
             if (pin) {
                 NSImage *icon = account_symbol(@"pin",NO);
@@ -1084,14 +1189,19 @@ static char OrbFullScreenContext;
                 control.contentTintColor = NSColor.secondaryLabelColor;
                 [row addSubview:control];
             } else {
-                control = button(row, title, NSMakeRect(width - 77, 6, 70, 23), self, @selector(performAccountAction:));
+                control = button(row, reauthorize ? title : [title stringByAppendingString:@" ›"],
+                                 NSMakeRect(width - 77, 6, 70, 23), self,
+                                 reauthorize ? @selector(performAccountAction:) : @selector(requestSwitch:));
                 control.enabled = resumeAuth || ![panel[@"account_busy"] boolValue];
                 control.bordered = NO;
                 control.wantsLayer = YES;
                 control.layer.cornerRadius = 5;
                 control.layer.borderWidth = 0.7;
-                control.contentTintColor = NSColor.systemRedColor;
-                NSColor *border = [NSColor.systemRedColor colorWithAlphaComponent:control.enabled ? 0.65 : 0.25];
+                NSColor *border = NSColor.separatorColor;
+                if (reauthorize) {
+                    control.contentTintColor = NSColor.systemRedColor;
+                    border = [NSColor.systemRedColor colorWithAlphaComponent:control.enabled ? 0.65 : 0.25];
+                }
                 control.layer.borderColor = border.CGColor;
                 control.controlSize = NSControlSizeSmall;
                 control.font = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];

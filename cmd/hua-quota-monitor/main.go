@@ -129,9 +129,15 @@ func run() error {
 	if err := history.initialize(); err != nil {
 		return err
 	}
+	show := showBalance()
+	if stored, ok := store.savedShowBalance(); ok {
+		show = stored
+	} else {
+		_ = store.saveShowBalance(show)
+	}
 	controller = &menuController{
 		services: menuServices{project: *project, auth: canonicalPath, store: storePath, base: *base, watch: *watch},
-		store:    store, results: make(map[string]quotaResult), showBalance: showBalance(),
+		store:    store, results: make(map[string]quotaResult), showBalance: show,
 		quota: quotaClient{base: strings.TrimRight(*base, "/"), cache: history, http: &http.Client{
 			Timeout:       20 * time.Second,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
@@ -152,7 +158,6 @@ func run() error {
 	if controller.monitorErr != nil {
 		return controller.monitorErr
 	}
-	controller.services.shared = controller.sharedQuota
 	if err := store.bootstrap(); err != nil {
 		displayMessage("无法添加当前账号", err.Error())
 	}
@@ -191,52 +196,20 @@ func (c *menuController) refresh(all bool) {
 	c.refreshing = true
 	c.renderLocked()
 	generation := c.generation
-	go c.fetch(all || c.monitor.Reset.Enabled, generation, c.monitor.Source)
+	go c.fetch(all || c.monitor.Reset.Enabled, generation)
 }
 
-func (c *menuController) fetch(all bool, generation uint64, source string) {
+func (c *menuController) fetch(all bool, generation uint64) {
 	local, err := c.store.profiles(true)
 	results := make(map[string]quotaResult)
-	var remote []profile
-	var remoteErr error
-	var remoteResults map[string]quotaResult
-	var shared sync.WaitGroup
-	if source == "magpie" {
-		shared.Add(1)
-		go func() {
-			defer shared.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			remote, remoteResults, remoteErr = fetchMagpie(ctx)
-			if remoteErr != nil {
-				var cacheErr error
-				remote, remoteResults, cacheErr = c.loadSnapshot()
-				remoteErr = errors.Join(remoteErr, cacheErr)
-				return
-			}
-			for _, p := range remote {
-				r := remoteResults[p.Name]
-				if r.Usage != nil && !r.Cached && r.Err == nil {
-					if e := c.quota.cache.record(p.ID, r); e != nil {
-						r.Err = e
-						remoteResults[p.Name] = r
-					}
-				}
-			}
-		}()
-	}
 	if err == nil {
 		c.mu.Lock()
-		pin := c.monitor.Pin
 		initial := len(c.profiles) == 0
 		c.mu.Unlock()
 		if initial {
 			c.showRecentProfiles(local, generation)
 		}
 		target := selectedProfile(local)
-		if containsProfile(local, pin) {
-			target = pin
-		}
 		var group sync.WaitGroup
 		var resultLock sync.Mutex
 		slots := make(chan struct{}, 3)
@@ -257,15 +230,9 @@ func (c *menuController) fetch(all bool, generation uint64, source string) {
 		}
 		group.Wait()
 	}
-	shared.Wait()
-	for _, p := range remote {
-		if !containsProfile(local, p.Name) {
-			results[p.Name] = remoteResults[p.Name]
-		}
-	}
 	c.mu.Lock()
 	if generation == c.generation && err == nil {
-		c.profiles = combineProfiles(local, remote, c.monitor.Pin)
+		c.profiles = append([]profile(nil), local...)
 		for name, result := range results {
 			c.results[name] = result
 		}
@@ -277,10 +244,7 @@ func (c *menuController) fetch(all bool, generation uint64, source string) {
 	}
 	current := generation == c.generation
 	if current {
-		c.refreshError = errors.Join(err, remoteErr)
-		if c.refreshError == nil {
-			c.refreshError = c.saveSnapshotLocked()
-		}
+		c.refreshError = err
 	}
 	c.refreshing = false
 	again := c.pendingAll
@@ -322,7 +286,7 @@ func (c *menuController) showRecentProfiles(profiles []profile, generation uint6
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation == c.generation {
-		c.profiles = combineProfiles(profiles, nil, c.monitor.Pin)
+		c.profiles = append([]profile(nil), profiles...)
 		for name, result := range recent {
 			c.results[name] = result
 		}
@@ -527,12 +491,6 @@ func (c *menuController) renderLocked() {
 		management = append(management, action("取消网页授权", "cancel-login"))
 	}
 	balance := menuEntry{Title: "菜单栏显示点数", Action: "balance", Checked: c.showBalance}
-	if c.monitor.Source == "magpie" {
-		if c.loginCancel == nil {
-			management = append(management, action("添加到喜鹊…", "magpie-add"))
-		}
-		management = append(management, action("打开喜鹊", "open-magpie"))
-	}
 	accounts = append(accounts, divider())
 	accounts = append(accounts, management...)
 	model.Items = append(model.Items, divider(), menuEntry{Title: "账号监控", Children: accounts},
@@ -610,37 +568,6 @@ func (c *menuController) add(label string, data []byte) error {
 		alias = fmt.Sprintf("%s-%d", initial, i)
 	}
 	return c.store.add(alias, label, data)
-}
-
-func (c *menuController) startMagpieLogin() {
-	c.mu.Lock()
-	if c.loginCancel != nil || c.mutating || c.resetting || c.monitor.Source != "magpie" {
-		c.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	c.loginDone, c.loginCancel = done, cancel
-	c.renderLocked()
-	c.mu.Unlock()
-	go func() {
-		defer cancel()
-		err := syncMagpie(ctx)
-		c.mu.Lock()
-		c.loginCancel, c.loginDone = nil, nil
-		close(done)
-		c.renderLocked()
-		c.mu.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			displayMessage("喜鹊授权未完成", err.Error())
-			return
-		}
-		c.feedback("已授权，正在同步喜鹊账号…")
-		c.refresh(true)
-	}()
 }
 
 func (c *menuController) startLogin(label, target string, temporary bool) {
@@ -827,9 +754,11 @@ func handleMenuAction(value string) {
 	case "balance":
 		c.mu.Lock()
 		c.showBalance = !c.showBalance
-		saveBalance(c.showBalance)
+		show := c.showBalance
 		c.renderLocked()
 		c.mu.Unlock()
+		saveBalance(show)
+		_ = c.store.saveShowBalance(show)
 	case "sync-accounts":
 		c.change(func() error {
 			rows, err := c.store.profiles(true)
@@ -870,8 +799,18 @@ func handleMenuAction(value string) {
 		if path := chooseAuthFile(); path != "" {
 			c.addFromFile(path)
 		}
-	case "switch-login":
-		c.switchLogin(item)
+	case "activate":
+		if item.Active || item.Err != nil || item.Path == "" {
+			return
+		}
+		if !confirm("切换到「"+item.Label+"」？", c.switchMessage()) {
+			return
+		}
+		fallthrough
+	case "activate-confirmed":
+		if !item.Active && item.Err == nil && item.Path != "" {
+			c.change(func() error { return c.activate(name) })
+		}
 	case "note", "clear-note":
 		c.mu.Lock()
 		previous := c.monitor.note(item)
@@ -901,10 +840,6 @@ func handleMenuAction(value string) {
 	case "delete":
 		if confirm("删除「"+item.Label+"」？", "将移除保存的登录凭据，历史额度会保留。") {
 			c.change(func() error { return c.store.change(name, "delete", "", nil) })
-		}
-	case "magpie-add":
-		if confirm("添加到喜鹊？", "在浏览器授权一次即可。喜鹊管理账号，Tide 自动同步额度。") {
-			c.startMagpieLogin()
 		}
 	case "reveal":
 		showFile(item.Path)

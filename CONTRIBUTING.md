@@ -6,7 +6,7 @@
 
 1. Fork 仓库并从 `main` 创建分支。
 2. 两个桌面端使用 Go 1.23 或更新版本。macOS 需 Xcode Command Line Tools，Windows 的完整面板需 Microsoft Edge WebView2 Runtime。
-3. 账号、额度、喜鹊只读监控、重置卡、趋势和项目同步逻辑放在 `cmd/hua-quota-monitor/` 的共享 Go 核心。平台代码只处理系统能力和界面。修改共享逻辑时同时检查 AppKit 和 Windows 的 `winui/`。
+3. 账号、额度、重置卡、趋势和项目同步逻辑放在 `cmd/hua-quota-monitor/` 的共享 Go 核心。平台代码只处理系统能力和界面。修改共享逻辑时同时检查 AppKit 和 Windows 的 `winui/`。
 4. 修改后运行受影响入口的测试。Python 3.10+ 只用于独立命令行工具及其测试。
 
 ### macOS 菜单栏

@@ -63,6 +63,13 @@ footer button { padding:5px; flex:none }
 .drag-copy { pointer-events:none; position:fixed; z-index:5; box-shadow:0 8px 26px #0003; opacity:.96; transform:scale(.98) }
 .login { flex:none; font-size:11px; line-height:21px; padding:0 9px; color:var(--secondary); border:1px solid #0002 }
 .login.error { color:var(--red); border-color:#dc343477 }
+.dialog .primary { background:var(--blue); color:white }
+.dialog .primary:hover:enabled { background:#0060cd }
+#popup .dialog { padding:5px; min-width:196px }
+.dialog p { margin:6px 0 9px; font-size:12px; color:var(--secondary) }
+.dialog h3 { overflow-wrap:anywhere; font-size:13px }
+.dialog .row { justify-content:flex-end }
+#popup .dialog button { width:auto; height:25px; padding:0 12px; font-size:12px }
 .meters { display:grid; grid-template-columns:1fr 1fr; gap:5px 16px; margin:5px 0 2px }
 .meter { min-width:0; font-size:11px; color:var(--secondary) }
 .meter.wide { grid-column:1/-1 }

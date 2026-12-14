@@ -23,7 +23,6 @@ type panelWindow struct {
 
 type panelAccount struct {
 	Note         string        `json:"note,omitempty"`
-	Magpie       bool          `json:"magpie,omitempty"`
 	Name         string        `json:"name"`
 	Label        string        `json:"label"`
 	Plan         string        `json:"plan,omitempty"`
@@ -44,20 +43,20 @@ type panelAccount struct {
 }
 
 type panelModel struct {
-	Source          string         `json:"source"`
-	SourceError     string         `json:"source_error,omitempty"`
-	MagpieAvailable bool           `json:"magpie_available"`
-	Reset           resetSettings  `json:"reset"`
-	Preferences     preferences    `json:"preferences"`
-	Notice          string         `json:"notice,omitempty"`
-	AccountBusy     bool           `json:"account_busy,omitempty"`
-	Active          string         `json:"active,omitempty"`
-	Updating        bool           `json:"updating,omitempty"`
-	Updated         string         `json:"updated,omitempty"`
-	HasError        bool           `json:"has_error,omitempty"`
-	Accounts        []panelAccount `json:"accounts"`
-	Additions       []menuEntry    `json:"additions"`
-	Settings        []menuEntry    `json:"settings"`
+	Source        string         `json:"source"`
+	SourceError   string         `json:"source_error,omitempty"`
+	Reset         resetSettings  `json:"reset"`
+	Preferences   preferences    `json:"preferences"`
+	Notice        string         `json:"notice,omitempty"`
+	SwitchMessage string         `json:"switch_message,omitempty"`
+	AccountBusy   bool           `json:"account_busy,omitempty"`
+	Active        string         `json:"active,omitempty"`
+	Updating      bool           `json:"updating,omitempty"`
+	Updated       string         `json:"updated,omitempty"`
+	HasError      bool           `json:"has_error,omitempty"`
+	Accounts      []panelAccount `json:"accounts"`
+	Additions     []menuEntry    `json:"additions"`
+	Settings      []menuEntry    `json:"settings"`
 }
 
 func panelWindowFor(window quotaWindow, now time.Time) panelWindow {
@@ -179,7 +178,7 @@ func nextResetCardExpiry(reset object, now time.Time) time.Time {
 
 func (c *menuController) panelModelLocked(selected string, additions, settings []menuEntry) panelModel {
 	panel := panelModel{
-		Source: c.monitor.Source, Reset: c.monitor.Reset, MagpieAvailable: magpieInstalled(), Preferences: c.preferences, Notice: c.notice,
+		Source: c.monitor.Source, Reset: c.monitor.Reset, Preferences: c.preferences, Notice: c.notice, SwitchMessage: c.switchMessage(),
 		AccountBusy: c.resetting || c.mutating || c.loginCancel != nil, Updating: c.refreshing || c.mutating, HasError: c.refreshError != nil,
 		Additions: additions, Settings: settings, Accounts: make([]panelAccount, 0, len(c.profiles)),
 	}
@@ -201,7 +200,6 @@ func (c *menuController) panelModelLocked(selected string, additions, settings [
 		panel.HasError = panel.HasError || result.Err != nil
 		account := panelAccountFor(item, result, selected)
 		account.Note = c.monitor.note(item)
-		account.Magpie = item.Magpie || item.Linked != ""
 		account.Actions = c.monitorActions(item, selected, result)
 		account.ResumeAuth = c.loginTarget != "" && c.loginTarget == item.Name && c.loginURL != ""
 		panel.Accounts = append(panel.Accounts, account)

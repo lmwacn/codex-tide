@@ -19,8 +19,6 @@ import (
 )
 
 type profile struct {
-	Magpie                       bool
-	MailKey, Linked, SwitchUser  string
 	Name, Label, Path, ID, Email string
 	Active, Selected             bool
 	Err                          error
@@ -68,9 +66,10 @@ type savedProfile struct {
 }
 
 type accountState struct {
-	Version  int                     `json:"version"`
-	Current  *string                 `json:"current"`
-	Profiles map[string]savedProfile `json:"profiles"`
+	Version     int                     `json:"version"`
+	Current     *string                 `json:"current"`
+	Profiles    map[string]savedProfile `json:"profiles"`
+	ShowBalance *bool                   `json:"show_balance,omitempty"`
 }
 
 type accountStore struct {
@@ -255,6 +254,28 @@ func validLabel(label string) bool {
 		strings.IndexFunc(label, unicode.IsControl) < 0
 }
 
+func (s accountStore) savedShowBalance() (bool, bool) {
+	var value, found bool
+	err := s.update(func(state *accountState, _ []profile) error {
+		if state.ShowBalance != nil {
+			value = *state.ShowBalance
+			found = true
+		}
+		return nil
+	}, false)
+	if err != nil {
+		return false, false
+	}
+	return value, found
+}
+
+func (s accountStore) saveShowBalance(show bool) error {
+	return s.update(func(state *accountState, _ []profile) error {
+		state.ShowBalance = &show
+		return nil
+	}, true)
+}
+
 func (s accountStore) profiles(sync bool) ([]profile, error) {
 	var result []profile
 	err := s.update(func(_ *accountState, profiles []profile) error {
@@ -383,6 +404,34 @@ func (s accountStore) change(name, action, label string, authData []byte) error 
 						}
 					}
 				}
+			case "activate":
+				target, err := readRegular(item.Path)
+				if err != nil {
+					return err
+				}
+				auth, err := decodeCredentials(target)
+				if err != nil {
+					return err
+				}
+				old, err := readRegular(s.canonical)
+				if err == nil {
+					oldAuth, err := decodeCredentials(old)
+					if err != nil {
+						return err
+					}
+					if sameAccount(oldAuth, auth) {
+						target = old
+					}
+					if err := s.snapshot(profiles, old); err != nil {
+						return err
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err := writePrivate(s.canonical, target); err != nil {
+					return err
+				}
+				state.Current = &name
 			case "reauthorize":
 				auth, err := decodeCredentials(authData)
 				if err != nil {
@@ -404,4 +453,25 @@ func (s accountStore) change(name, action, label string, authData []byte) error 
 		}
 		return errors.New("账号不存在")
 	}, action != "reauthorize")
+}
+
+func (s accountStore) snapshot(profiles []profile, data []byte) error {
+	for _, item := range profiles {
+		if item.Active {
+			return writePrivate(item.Path, data)
+		}
+	}
+	file, err := os.CreateTemp(filepath.Join(s.root, "backups"), "canonical-*.auth.json")
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := writePrivate(path, data); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
 }

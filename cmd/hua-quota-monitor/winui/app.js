@@ -124,6 +124,16 @@
     position();
     popup.querySelector("input:enabled,button:enabled,summary")?.focus({preventScroll:true});
   }
+  function confirmSwitch(trigger, account) {
+    const box = el("div","dialog"), title = "切换到「" + account.label + "」？";
+    box.append(el("h3","",title), el("p","",panel.switch_message || ""),
+      row(button("取消","",dismiss), button("确认切换","primary",() => {
+        dismiss();
+        if ((panel.accounts || []).some(a => a.name === account.name && !a.active && !a.auth_required))
+          send("activate-confirmed:" + account.name);
+      })));
+    openPopup(trigger, box, title);
+  }
   function menu(trigger, entries) {
     const contents = document.createDocumentFragment();
     for (const entry of entries) {
@@ -264,7 +274,7 @@
       pin.append(icon("pin",a.selected));
       head.append(describe(pin,a.selected ? "已置顶" : "置顶并显示此账号的额度"));
     }
-    const entries = actions.filter(e => !e.action.startsWith("select:") && !((a.auth_required || a.resume_auth) && e.action.startsWith("reauthorize:")));
+    const entries = actions.filter(e => !e.action.startsWith("select:") && !e.action.startsWith("activate:") && !((a.auth_required || a.resume_auth) && e.action.startsWith("reauthorize:")));
     if (a.detail?.length) {
       if (entries.length) entries.push({separator:true});
       entries.push(...a.detail);
@@ -273,11 +283,13 @@
       const more = button("•••","icon more",trigger => menu(trigger,entries));
       head.append(describe(more,a.label+" 的更多操作"));
     }
+    if (has("activate"))
+      head.append(describe(button("切换登录 ›","login",trigger => confirmSwitch(trigger,a),panel.account_busy),"切换到此账号"));
     if ((a.auth_required || a.resume_auth) && has("reauthorize"))
       head.append(button(a.resume_auth ? "继续授权" : "重新授权","login error",
         (a.resume_auth ? "reopen-login:" : "reauthorize:")+a.name,!a.resume_auth && panel.account_busy));
     card.append(head);
-    const summary = [a.magpie && "喜鹊", a.cached && "缓存", a.auth_required && "需重新授权", a.note].filter(Boolean).join(" · ");
+    const summary = [a.cached && "缓存", a.auth_required && "需重新授权", a.note].filter(Boolean).join(" · ");
     if (summary) {
       const subtitle = el("div","muted truncate",summary);
       subtitle.title = summary;
@@ -339,12 +351,7 @@
     const prefs = panel.preferences || {};
     const entries = (panel.settings || []).flatMap(item => item.children || [item]);
     const action = op => entries.find(item => item.action===op);
-    const magpie = panel.source==="magpie";
-    const source = toggle("同步喜鹊账号",magpie,magpie?"source:local":"source:magpie",!magpie && !panel.magpie_available);
-    group("账号",setting("同步喜鹊账号","refresh",source));
     if (panel.source_error) main.append(el("p","hint error",panel.source_error));
-    else if (!panel.magpie_available) main.append(el("p","hint muted","未检测到喜鹊，本地账号可正常使用。"));
-    else if (magpie) main.append(el("p","hint muted","喜鹊额度快照与本地账号一起显示，备注仅保存在 Tide。刷新时可能同时查询喜鹊的其他服务额度。"));
     if (panel.reset) resetSettings(panel.reset);
     const general = [];
     if (action("sync")) general.push(setting(action("sync").title,"refresh","sync"));
@@ -412,29 +419,15 @@
     if (page) settings(); else accounts();
     main.scrollTop=offset;
     if (focus) Array.from(main.querySelectorAll("[data-action]")).find(el=>el.dataset.action===focus)?.focus({preventScroll:true});
-    const magpie = panel.source==="magpie";
-    $("#source").hidden = !!page || !magpie;
     primary.replaceChildren(icon(page?"chart":"plus"),page?"额度趋势":"添加账号");
     primary.onclick=()=>page ? send("dashboard") : menu(primary,panel.additions || []);
     const updated = panel.updating?"正在刷新…":panel.updated?"更新于 "+panel.updated:"";
     $("#stamp").textContent = page ? "" : [updated,panel.has_error?"部分查询失败":""].filter(Boolean).join(" · ");
   }
   function update(next) {
-    if (panel.source!==next.panel.source) {
-      queued=null;
-      if (anchor) dismiss();
-      if (dragging) endDrag(false);
-      selecting=false;
-    }
     if (anchor || dragging || selecting) {queued=next;return;}
-    const prior = panel;
     model=next;
     panel=next.panel;
-    if (prior.source!==panel.source) {
-      search.value="";
-      scroll[0]=0;
-      if (!page) main.scrollTop=0;
-    }
     refresh.disabled=!!panel.updating;
     const notice = $("#notice");
     notice.hidden=!panel.notice;

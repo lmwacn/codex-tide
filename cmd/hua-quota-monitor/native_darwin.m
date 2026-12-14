@@ -7,6 +7,7 @@
 static NSStatusItem *statusItem;
 static QuotaPanelController *panel;
 static NSString *const BalancePreference = @"huaQuotaShowMenubarBalance";
+static NSString *const DesktopBundle = @"com.openai.codex";
 
 @interface QuotaMenuTarget : NSObject
 - (void)select:(NSMenuItem *)sender;
@@ -128,6 +129,20 @@ void tide_notify(const char *title, const char *detail) {
     }
 }
 
+int confirm_restart_desktop_server(void) {
+    __block int accepted = 0;
+    void (^show)(void) = ^{
+        NSAlert *dialog = alert(@"Codex 还有任务在运行",
+            @"重启后台会中断正在运行的任务，Codex 窗口会保持打开。切换后可回到原对话继续。");
+        [[dialog addButtonWithTitle:@"重启后台并切换"] setKeyEquivalent:@""];
+        [[dialog addButtonWithTitle:@"取消"] setKeyEquivalent:@"\e"];
+        accepted = [dialog runModal] == NSAlertFirstButtonReturn;
+    };
+    if (NSThread.isMainThread) show();
+    else dispatch_sync(dispatch_get_main_queue(), show);
+    return accepted;
+}
+
 char *read_text(const char *title, const char *initial) {
     NSAlert *dialog = alert(string(title), @"");
     NSTextField *field = [[TideTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
@@ -185,20 +200,67 @@ void show_authorization_url(const char *url) {
 }
 
 static NSUserDefaults *preferences(void) {
-    return [[[NSUserDefaults alloc] initWithSuiteName:@"com.xiaomeng.hua-quota-monitor"] autorelease];
+    // 套件名如果写成自己的 bundle id，进程内经常读不到已保存的值，缺失又会被当成开启。
+    return NSUserDefaults.standardUserDefaults;
 }
 
 int show_balance(void) {
     @autoreleasepool {
         NSUserDefaults *store = preferences();
-        return [store objectForKey:BalancePreference] == nil || [store boolForKey:BalancePreference];
+        if ([store objectForKey:BalancePreference] != nil) return [store boolForKey:BalancePreference];
+        NSUserDefaults *suite = [[[NSUserDefaults alloc] initWithSuiteName:@"com.xiaomeng.hua-quota-monitor"] autorelease];
+        if ([suite objectForKey:BalancePreference] == nil) return 1;
+        return [suite boolForKey:BalancePreference];
     }
 }
 
 void save_balance(int show) {
     @autoreleasepool {
-        [preferences() setBool:show forKey:BalancePreference];
+        BOOL enabled = show != 0;
+        NSUserDefaults *store = preferences();
+        [store setBool:enabled forKey:BalancePreference];
+        [store synchronize];
+        NSUserDefaults *suite = [[[NSUserDefaults alloc] initWithSuiteName:@"com.xiaomeng.hua-quota-monitor"] autorelease];
+        [suite setBool:enabled forKey:BalancePreference];
+        [suite synchronize];
     }
+}
+
+char *desktop_apps(void) {
+    @autoreleasepool {
+        NSMutableArray *apps = [NSMutableArray array];
+        for (NSRunningApplication *app in
+             [NSRunningApplication runningApplicationsWithBundleIdentifier:DesktopBundle]) {
+            if (app.bundleURL.path) {
+                [apps addObject:@{@"pid": @(app.processIdentifier), @"bundle": app.bundleURL.path}];
+            }
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:apps options:0 error:NULL];
+        NSString *json = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
+        return json ? strdup(json.UTF8String) : NULL;
+    }
+}
+
+int quit_desktop_wait(int pid) {
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!app) return 1;
+        if (![app.bundleIdentifier isEqualToString:DesktopBundle] || ![app terminate]) return 0;
+        for (int i = 0; i < 40 && !app.terminated; i++)
+            [NSThread sleepForTimeInterval:0.25];
+        return app.terminated;
+    }
+}
+
+void open_desktop(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:DesktopBundle];
+        if (!url || ![NSWorkspace.sharedWorkspace openURL:url]) {
+            NSAlert *dialog = alert(@"登录文件已更新", @"请手动打开 ChatGPT。");
+            [dialog addButtonWithTitle:@"好"];
+            [dialog runModal];
+        }
+    });
 }
 
 void quit_menu(void) {

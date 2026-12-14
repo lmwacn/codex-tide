@@ -83,6 +83,42 @@ func TestExistingAccountStorePreservesCurrentAndCanonical(t *testing.T) {
 	}
 }
 
+func TestActivateSavedAccount(t *testing.T) {
+	store := newTestStore(t)
+	first, second := testAuth("one", "first-token"), testAuth("two", "second-token")
+	if err := store.add("first", "甲", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.add("second", "乙", second); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(store.canonical, first); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := store.profiles(false)
+	if err != nil || len(profiles) != 2 || !profiles[0].Active || profiles[1].Active {
+		t.Fatalf("初始登录账号不正确：%+v %v", profiles, err)
+	}
+	if err := store.change(profiles[1].Name, "activate", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := readRegular(store.canonical)
+	if err != nil || string(data) != string(second) {
+		t.Fatal("当前登录未替换为目标账号")
+	}
+	profiles, err = store.profiles(false)
+	if err != nil || profiles[0].Active || !profiles[1].Active {
+		t.Fatalf("切换后的登录标记不正确：%+v %v", profiles, err)
+	}
+	saved, err := readRegular(profiles[0].Path)
+	if err != nil || string(saved) != string(first) {
+		t.Fatal("切换不应改写其他账号的登录文件")
+	}
+	if !profiles[1].Selected {
+		t.Fatal("切换后应把目标账号设为当前账号")
+	}
+}
+
 func TestStoreRejectsSymlinkedProfiles(t *testing.T) {
 	store := newTestStore(t)
 	directory := filepath.Join(store.root, "accounts")
@@ -190,5 +226,32 @@ func TestBootstrapRespectsDeletedLastAccount(t *testing.T) {
 	profiles, err := store.profiles(false)
 	if err != nil || len(profiles) != 0 {
 		t.Fatalf("profiles = %v, err = %v", profiles, err)
+	}
+}
+
+func TestShowBalancePreferenceSurvives(t *testing.T) {
+	store := newTestStore(t)
+	if _, ok := store.savedShowBalance(); ok {
+		t.Fatal("未设置时不应读到点数开关")
+	}
+	if err := store.saveShowBalance(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.add("first", "第一", testAuth("one", "token")); err != nil {
+		t.Fatal(err)
+	}
+	shown, ok := store.savedShowBalance()
+	if !ok || shown {
+		t.Fatalf("关闭状态未保留：%v %v", shown, ok)
+	}
+	if err := store.saveShowBalance(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.change("first", "rename", "个人", nil); err != nil {
+		t.Fatal(err)
+	}
+	shown, ok = store.savedShowBalance()
+	if !ok || !shown {
+		t.Fatalf("开启状态未保留：%v %v", shown, ok)
 	}
 }
