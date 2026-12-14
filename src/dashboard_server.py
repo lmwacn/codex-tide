@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from src.account_store import AccountStore, AccountStoreError
+from src.account_store import AccountCredentials, AccountStore, AccountStoreError
 from src.quota_service import QuotaService
 from src.rate_windows import usage_rate_limit_sections
 from src.usage_monitor import UsageMonitor
@@ -104,6 +104,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/accounts":
             self._handle_accounts()
             return
+        if path == "/api/account-credentials":
+            self._handle_account_credentials(query.get("account", [None])[0])
+            return
         if path == "/api/codex":
             account_name = query.get("account", [None])[0]
             if query.get("cached") == ["1"]:
@@ -115,6 +118,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_file(self.web_dir / "dashboard.html")
             return
         self._serve_file(self.web_dir / path.lstrip("/"))
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path not in ("/api/accounts", "/api/account-credentials", "/api/account-authorize"):
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("请求数据格式无效")
+            account_name = str(payload.get("name") or "").strip()
+            if parsed.path == "/api/accounts":
+                profile = self.quota_service.account_store.create_account(
+                    account_name,
+                    display_name=payload.get("display_name"),
+                    credentials=AccountCredentials(
+                        username=str(payload.get("username") or ""),
+                        password=str(payload.get("password") or ""),
+                        totp_secret=str(payload.get("totp_secret") or ""),
+                    ),
+                )
+                self._send_json(201, {"name": profile.name, "display_name": profile.display_name})
+            elif parsed.path == "/api/account-authorize":
+                if not account_name:
+                    raise ValueError("缺少账号名")
+                profile = self.quota_service.account_store.import_account(
+                    account_name,
+                    self.quota_service.account_store.canonical_auth_path,
+                    replace=True,
+                )
+                self._send_json(200, self._account_payload(profile))
+            else:
+                if not account_name:
+                    account_name = str(parse_qs(parsed.query).get("account", [""])[0])
+                credentials = self.quota_service.account_store.set_credentials(
+                    account_name,
+                    username=str(payload.get("username") or ""),
+                    password=str(payload.get("password") or ""),
+                    totp_secret=str(payload.get("totp_secret") or ""),
+                )
+                self._send_json(200, self._credentials_payload(credentials))
+        except (ValueError, AccountStoreError) as exc:
+            self._send_json(400, {"error": str(exc)})
 
     def do_HEAD(self) -> None:
         path = urlparse(self.path).path
@@ -147,19 +194,55 @@ class DashboardHandler(BaseHTTPRequestHandler):
             200,
             {
                 "accounts": [
-                    {
-                        "name": profile.name,
-                        "display_name": profile.display_name,
-                        "email": profile.email,
-                        "is_current": profile.is_current,
-                        "is_active": profile.is_active,
-                        "available": profile.error is None,
-                    }
+                    self._account_payload(profile)
                     for profile in profiles
                 ],
                 "default_account": selected,
             },
         )
+
+    def _account_payload(self, profile: Any) -> dict[str, Any]:
+        credentials = self.quota_service.account_store.get_credentials(profile.name)
+        try:
+            totp_code = credentials.totp_code
+        except ValueError:
+            totp_code = None
+        return {
+            "name": profile.name,
+            "display_name": profile.display_name,
+            "email": profile.email,
+            "is_current": profile.is_current,
+            "is_active": profile.is_active,
+            "available": profile.error is None,
+            "error": profile.error,
+            "has_credentials": bool(credentials.username or credentials.password),
+            "has_2fa": bool(credentials.totp_secret),
+            "totp_code": totp_code,
+            "totp_seconds_remaining": credentials.totp_seconds_remaining,
+        }
+
+    def _credentials_payload(self, credentials: AccountCredentials) -> dict[str, Any]:
+        try:
+            totp_code = credentials.totp_code
+        except ValueError:
+            totp_code = None
+        return {
+            "username": credentials.username,
+            "password": credentials.password,
+            "totp_secret": credentials.totp_secret,
+            "totp_code": totp_code,
+            "totp_seconds_remaining": credentials.totp_seconds_remaining,
+        }
+
+    def _handle_account_credentials(self, account_name: str | None) -> None:
+        if not account_name:
+            self._send_json(400, {"error": "缺少账号名"})
+            return
+        try:
+            credentials = self.quota_service.account_store.get_credentials(account_name)
+            self._send_json(200, self._credentials_payload(credentials))
+        except AccountStoreError as exc:
+            self._send_json(404, {"error": str(exc)})
 
     def _handle_codex(self, account_name: str | None) -> None:
         profile = self._resolve_profile(account_name)

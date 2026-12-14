@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import tempfile
 import threading
+import struct
+import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
@@ -60,6 +64,21 @@ class AccountProfile:
     is_current: bool = False
     is_active: bool = False
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class AccountCredentials:
+    username: str = ""
+    password: str = ""
+    totp_secret: str = ""
+
+    @property
+    def totp_code(self) -> str | None:
+        return generate_totp(self.totp_secret) if self.totp_secret else None
+
+    @property
+    def totp_seconds_remaining(self) -> int | None:
+        return 30 - (int(time.time()) % 30) if self.totp_secret else None
 
 
 @dataclass(frozen=True)
@@ -136,7 +155,7 @@ class AccountStore:
 
         with self._locked():
             destination = self._auth_path(name)
-            if destination.exists() and not replace:
+            if destination.parent.exists() and not replace:
                 raise AccountExistsError(f"账号已存在：{name}")
             self._ensure_private_dir(destination.parent)
             self._atomic_write(destination, credential)
@@ -144,6 +163,60 @@ class AccountStore:
             if make_current:
                 self._set_current_unlocked(name)
             return self._profile_unlocked(name)
+
+    def create_account(
+        self,
+        name: str,
+        *,
+        display_name: str | None = None,
+        credentials: AccountCredentials | None = None,
+        make_current: bool = False,
+    ) -> AccountProfile:
+        """创建可先填写账号信息、稍后再完成授权的本地账号。"""
+        self.validate_name(name)
+        normalized = self.validate_display_name(display_name) if display_name is not None else None
+        with self._locked():
+            account_dir = self.accounts_dir / name
+            if account_dir.exists():
+                raise AccountExistsError(f"账号已存在：{name}")
+            self._ensure_private_dir(account_dir)
+            self._set_display_name_unlocked(name, normalized)
+            if credentials is not None:
+                self._write_credentials_unlocked(name, credentials)
+            if make_current or self._current_name_unlocked() is None:
+                self._set_current_unlocked(name)
+            return self._profile_unlocked(name, tolerate_invalid=True)
+
+    def get_credentials(self, name: str) -> AccountCredentials:
+        self.validate_name(name)
+        with self._locked():
+            if not (self.accounts_dir / name).is_dir():
+                raise AccountNotFoundError(f"账号不存在：{name}")
+            path = self._credentials_path(name)
+            if not path.is_file():
+                return AccountCredentials()
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise AccountStoreError(f"账号凭据格式无效：{path}") from exc
+            if not isinstance(payload, dict):
+                raise AccountStoreError(f"账号凭据格式无效：{path}")
+            return AccountCredentials(
+                username=str(payload.get("username") or ""),
+                password=str(payload.get("password") or ""),
+                totp_secret=_normalize_totp_secret(str(payload.get("totp_secret") or "")),
+            )
+
+    def set_credentials(self, name: str, *, username: str = "", password: str = "", totp_secret: str = "") -> AccountCredentials:
+        self.validate_name(name)
+        if not isinstance(username, str) or not isinstance(password, str) or not isinstance(totp_secret, str):
+            raise AccountStoreError("账号、密码和 2FA 密钥必须是文本")
+        credentials = AccountCredentials(username=username, password=password, totp_secret=_normalize_totp_secret(totp_secret))
+        with self._locked():
+            if not (self.accounts_dir / name).is_dir():
+                raise AccountNotFoundError(f"账号不存在：{name}")
+            self._write_credentials_unlocked(name, credentials)
+            return credentials
 
     def reauthorize_account(self, name: str, credential: bytes) -> AccountProfile:
         """更新同一账号的授权，并同步已激活账号以免旧凭据回写。"""
@@ -193,7 +266,7 @@ class AccountStore:
     def get_current(self) -> AccountProfile | None:
         with self._locked():
             name = self._current_name_unlocked()
-            if name is None or not self._auth_path(name).is_file():
+            if name is None or not (self.accounts_dir / name).is_dir():
                 return None
             return self._profile_unlocked(name)
 
@@ -202,7 +275,7 @@ class AccountStore:
 
         self.validate_name(name)
         with self._locked():
-            if not self._auth_path(name).is_file():
+            if not (self.accounts_dir / name).is_dir():
                 raise AccountNotFoundError(f"账号不存在：{name}")
             self._set_current_unlocked(name)
             return self._profile_unlocked(name)
@@ -224,14 +297,19 @@ class AccountStore:
         self.validate_name(name)
         with self._locked():
             auth_path = self._auth_path(name)
-            if not auth_path.is_file():
-                raise AccountNotFoundError(f"账号不存在：{name}")
             account_dir = auth_path.parent
-            if set(account_dir.iterdir()) != {auth_path}:
+            if not account_dir.is_dir():
+                raise AccountNotFoundError(f"账号不存在：{name}")
+            allowed = {auth_path, self._credentials_path(name)}
+            if set(account_dir.iterdir()) - allowed:
                 raise AccountStoreError(f"账号目录包含其他文件，无法安全删除：{account_dir}")
             state = self._read_state_unlocked()
             try:
-                auth_path.unlink()
+                if auth_path.exists():
+                    auth_path.unlink()
+                credentials_path = self._credentials_path(name)
+                if credentials_path.exists():
+                    credentials_path.unlink()
                 account_dir.rmdir()
             except OSError as exc:
                 raise AccountStoreError(f"无法删除账号凭据：{name}") from exc
@@ -337,7 +415,22 @@ class AccountStore:
     ) -> AccountProfile:
         auth_path = self._auth_path(name)
         if not auth_path.is_file():
-            raise AccountNotFoundError(f"账号不存在：{name}")
+            if not auth_path.parent.is_dir():
+                raise AccountNotFoundError(f"账号不存在：{name}")
+            if current_name is None:
+                current_name = self._current_name_unlocked()
+            if active_name is None:
+                active_name = self._detect_active_name_unlocked()
+            return AccountProfile(
+                name=name,
+                display_name=self._display_name_unlocked(name),
+                auth_path=auth_path,
+                account_id=None,
+                email=None,
+                is_current=name == current_name,
+                is_active=name == active_name,
+                error="尚未完成授权",
+            )
         try:
             metadata = _parse_auth_bytes(auth_path.read_bytes(), auth_path)
             error = None
@@ -521,6 +614,24 @@ class AccountStore:
             raise AccountStoreError(f"账号路径不能是符号链接：{name}")
         return auth_path
 
+    def _credentials_path(self, name: str) -> Path:
+        self.validate_name(name)
+        account_dir = self.accounts_dir / name
+        if account_dir.is_symlink():
+            raise AccountStoreError(f"账号路径不能是符号链接：{name}")
+        return account_dir / "credentials.json"
+
+    def _write_credentials_unlocked(self, name: str, credentials: AccountCredentials) -> None:
+        payload = {
+            "username": credentials.username,
+            "password": credentials.password,
+            "totp_secret": _normalize_totp_secret(credentials.totp_secret),
+        }
+        self._atomic_write(
+            self._credentials_path(name),
+            (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+
     def _ensure_layout(self) -> None:
         self._ensure_private_dir(self.root)
         self._ensure_private_dir(self.accounts_dir)
@@ -631,3 +742,24 @@ def _decode_jwt_payload(token: Any) -> dict[str, Any]:
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _normalize_totp_secret(secret: str) -> str:
+    return "".join(secret.strip().upper().split()).replace("-", "")
+
+
+def generate_totp(secret: str, timestamp: int | None = None) -> str:
+    """Generate a standard 6-digit SHA1 TOTP without external dependencies."""
+    normalized = _normalize_totp_secret(secret)
+    if not normalized:
+        raise ValueError("2FA 密钥不能为空")
+    try:
+        padding = "=" * (-len(normalized) % 8)
+        key = base64.b32decode(normalized + padding, casefold=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("2FA 密钥不是有效的 Base32") from exc
+    counter = int((time.time() if timestamp is None else timestamp) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    number = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{number:06d}"

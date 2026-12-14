@@ -97,6 +97,20 @@
         color: white;
       }
 
+      .account-tools { display: flex; gap: 8px; align-items: center; }
+      .modal-backdrop { position: fixed; inset: 0; display: none; place-items: center; padding: 18px; background: rgba(15, 23, 42, .42); z-index: 10; }
+      .modal-backdrop.open { display: grid; }
+      .modal { width: min(560px, 100%); max-height: calc(100vh - 36px); overflow: auto; border-radius: 14px; background: var(--panel); box-shadow: 0 24px 70px rgba(15,23,42,.25); padding: 24px; }
+      .modal h2 { margin-bottom: 18px; }
+      .form-grid { display: grid; gap: 12px; }
+      .form-grid label { display: grid; gap: 6px; color: var(--muted); font-size: 13px; }
+      .form-grid input { height: 40px; border: 1px solid var(--line); border-radius: 8px; padding: 0 11px; font: inherit; color: var(--ink); background: var(--panel); }
+      .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+      .account-list { display: grid; gap: 8px; margin-bottom: 20px; }
+      .account-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+      .account-item small { display: block; color: var(--muted); margin-top: 3px; }
+      .account-item button { height: 32px; padding: 0 10px; }
+
       main {
         display: grid;
         grid-template-columns: 1fr;
@@ -326,6 +340,7 @@
         </div>
         <div class="actions">
           <select id="accountSelect" aria-label="选择监控账号" hidden></select>
+          <button id="manageAccounts">账号管理</button>
           <button id="refresh" class="primary">刷新</button>
         </div>
       </header>
@@ -394,10 +409,27 @@
       </main>
     </div>
 
+    <div class="modal-backdrop" id="accountModal" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+      <div class="modal">
+        <h2 id="accountModalTitle">账号管理</h2>
+        <div class="account-list" id="accountList"></div>
+        <form id="accountForm" class="form-grid">
+          <label>账号内部名称<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" autocomplete="off" /></label>
+          <label>显示名称<input name="display_name" maxlength="64" required /></label>
+          <label>账号或邮箱<input name="username" autocomplete="username" /></label>
+          <label>密码<input name="password" type="password" autocomplete="new-password" /></label>
+          <label>2FA 密钥（Base32）<input name="totp_secret" autocomplete="off" /></label>
+          <div class="hint">保存后可在账号列表中查看动态码并复制账号、密码和 2FA。账号可以先保存，之后再完成授权。</div>
+          <div class="modal-actions"><button type="button" id="bindCurrentAuth">绑定当前授权</button><button type="button" id="closeAccountModal">取消</button><button class="primary" type="submit">保存账号</button></div>
+        </form>
+      </div>
+    </div>
+
     <script>
       const el = (id) => document.getElementById(id);
       const seriesColors = ["#2563eb", "#16825d", "#b7791f", "#c2413b", "#7c3aed"];
       let loadVersion = 0;
+      let accountCache = [];
 
       function codexApiUrl(cached = false, accountName = el("accountSelect").value) {
         const parameters = new URLSearchParams();
@@ -412,6 +444,7 @@
           if (!response.ok) return;
           const data = await response.json();
           const accounts = data.accounts || [];
+          accountCache = accounts;
           if (!accounts.length) return;
           const selector = el("accountSelect");
           selector.innerHTML = accounts.map((account) => {
@@ -430,6 +463,51 @@
           // 多账号列表不影响当前登录账号的额度查询。
         }
       }
+
+      function openAccountModal(account) {
+        const modal = el("accountModal");
+        const form = el("accountForm");
+        const nameField = form.elements.namedItem("name");
+        form.reset();
+        nameField.readOnly = Boolean(account);
+        if (account) {
+          nameField.value = account.name;
+          form.display_name.value = account.display_name;
+          fetch(`./api/account-credentials?account=${encodeURIComponent(account.name)}`, { cache: "no-store" })
+            .then((response) => response.json()).then((credentials) => {
+              form.username.value = credentials.username || "";
+              form.password.value = credentials.password || "";
+              form.totp_secret.value = credentials.totp_secret || "";
+            }).catch(() => {});
+        }
+        modal.classList.add("open");
+        nameField.focus();
+      }
+
+      function closeAccountModal() { el("accountModal").classList.remove("open"); }
+
+      async function renderAccountList() {
+        const list = el("accountList");
+        list.innerHTML = accountCache.length ? accountCache.map((account) => `
+          <div class="account-item"><div><strong>${escapeHtml(account.display_name)}</strong><small>${escapeHtml(account.email || account.error || "尚未完成授权")}${account.totp_code ? ` · 2FA ${escapeHtml(account.totp_code)}（${account.totp_seconds_remaining}s）` : ""}</small></div>
+            <div><button type="button" data-copy-account="${escapeHtml(account.name)}">复制账号密码+2FA</button> <button type="button" data-edit-account="${escapeHtml(account.name)}">编辑</button></div></div>`).join("") : '<div class="hint">还没有账号，可以先填写信息再授权。</div>';
+        for (const button of list.querySelectorAll("[data-edit-account]")) {
+          button.addEventListener("click", () => openAccountModal(accountCache.find((item) => item.name === button.dataset.editAccount)));
+        }
+        for (const button of list.querySelectorAll("[data-copy-account]")) {
+          button.addEventListener("click", async () => {
+            const name = button.dataset.copyAccount;
+            const response = await fetch(`./api/account-credentials?account=${encodeURIComponent(name)}`, { cache: "no-store" });
+            const credentials = await response.json();
+            const text = [credentials.username, credentials.password, credentials.totp_code].filter((value) => value).join("\n");
+            await navigator.clipboard.writeText(text);
+            button.textContent = "已复制";
+            setTimeout(() => { button.textContent = "复制账号密码+2FA"; }, 1400);
+          });
+        }
+      }
+
+      async function refreshAccountManager() { await loadAccounts(); await renderAccountList(); }
 
       function fmtTime(value) {
         if (!value) return "-";
@@ -694,12 +772,34 @@
 
       el("refresh").addEventListener("click", load);
       el("accountSelect").addEventListener("change", load);
+      el("manageAccounts").addEventListener("click", async () => { await refreshAccountManager(); el("accountModal").classList.add("open"); });
+      el("closeAccountModal").addEventListener("click", closeAccountModal);
+      el("bindCurrentAuth").addEventListener("click", async () => {
+        const name = el("accountForm").elements.namedItem("name").value;
+        if (!name) return;
+        const response = await fetch("./api/account-authorize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+        const data = await response.json();
+        if (!response.ok) { el("error").textContent = data.error || "绑定授权失败"; el("error").style.display = "block"; return; }
+        closeAccountModal(); await refreshAccountManager(); await load();
+      });
+      el("accountModal").addEventListener("click", (event) => { if (event.target === el("accountModal")) closeAccountModal(); });
+      el("accountForm").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const editing = form.elements.namedItem("name").readOnly;
+        const url = editing ? `./api/account-credentials?account=${encodeURIComponent(payload.name)}` : "./api/accounts";
+        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        const data = await response.json();
+        if (!response.ok) { el("error").textContent = data.error || "保存失败"; el("error").style.display = "block"; return; }
+        closeAccountModal(); await refreshAccountManager(); await load();
+      });
       async function initialize() {
         await loadAccounts();
         await load();
       }
       initialize();
-      setInterval(load, 60_000);
+      setInterval(async () => { await loadAccounts(); if (el("accountModal").classList.contains("open")) await renderAccountList(); await load(); }, 30_000);
     </script>
   </body>
 </html>
