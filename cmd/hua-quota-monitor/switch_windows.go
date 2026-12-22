@@ -3,60 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
-	"strings"
-	"syscall"
-	"unsafe"
 )
-
-var switchSessionID = syscall.NewLazyDLL("kernel32.dll").NewProc("ProcessIdToSessionId")
-
-func windowsSessionID(pid uint32) (uint32, error) {
-	var id uint32
-	if ok, _, err := switchSessionID.Call(uintptr(pid), uintptr(unsafe.Pointer(&id))); ok == 0 {
-		return 0, err
-	}
-	return id, nil
-}
-
-func windowsCodexProcess(name string) bool {
-	switch strings.ToLower(name) {
-	case "codex.exe", "chatgpt.exe", "codex-app-server.exe", "codex-x86_64-pc-windows-msvc.exe", "codex-aarch64-pc-windows-msvc.exe":
-		return true
-	}
-	return false
-}
-
-func windowsCodexRunning() (bool, error) {
-	pid := uint32(os.Getpid())
-	session, err := windowsSessionID(pid)
-	if err != nil {
-		return false, err
-	}
-	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return false, err
-	}
-	defer syscall.CloseHandle(snap)
-	var p syscall.ProcessEntry32
-	p.Size = uint32(unsafe.Sizeof(p))
-	for err = syscall.Process32First(snap, &p); err == nil; err = syscall.Process32Next(snap, &p) {
-		if p.ProcessID == pid || p.ParentProcessID == pid || !windowsCodexProcess(syscall.UTF16ToString(p.ExeFile[:])) {
-			continue
-		}
-		owner, e := windowsSessionID(p.ProcessID)
-		if e != nil {
-			return false, e
-		}
-		if owner == session {
-			return true, nil
-		}
-	}
-	if !errors.Is(err, syscall.ERROR_NO_MORE_FILES) {
-		return false, err
-	}
-	return false, nil
-}
 
 func (c *menuController) activate(name string) error {
 	return c.switchWindowsAccount(name, windowsCodexRunning, confirm)
